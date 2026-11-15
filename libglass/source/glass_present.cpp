@@ -594,6 +594,11 @@ extern "C" void ryzGpuStart(NWindow*, u32 width, u32 height, const float layerRe
     g_job.started = true;
 }
 
+// Окно оверлея перетащили за шапку: место слоя для поиска своего окна на экране (когда окно не нашлось в регистрах).
+extern "C" void ryzGpuSetLayerRect(const float layerRect[4]) {
+    for (unsigned i = 0; i < 4; ++i) g_layerRect[i] = layerRect[i];
+}
+
 extern "C" bool ryzGpuReady(void) {
     // Зовёт Renderer в начале каждого кадра, пока кадры идут через libnx. «Размытие GPU» выключено (меню и апплет готовят
     // видеочип и тогда) — окно остаётся у libnx, кадры как без стекла; включат — окно перейдёт к видеочипу на ближайшей

@@ -387,6 +387,8 @@ extern "C" {
     // кадр без размытия, фон темы как есть. Меню Ryzhand и системный апплет готовят видеочип и при выключенном размытии
     // (кадры через libnx, пока его не включат) — у них оно включается на лету; остальные оверлеи читают ключ при запуске.
     void ryzGlassSetEnabled(bool on) __attribute__((weak));
+    // Слой сдвинули (окно оверлея перетащили за шапку): новый layerRect для поиска своего окна на экране.
+    void ryzGpuSetLayerRect(const float layerRect[4]) __attribute__((weak));
 }
 
 
@@ -13828,6 +13830,215 @@ namespace tsl {
     };
     
 
+    // ── Окна на одном экране: оверлей и панель sys-quick ──────────────────────
+    //
+    // Оверлеи (ovlloader) и sys-quick (системный апплет вместо overlayDisp) — разные процессы, касания видят оба.
+    // Каждый пишет, где открыто его окно, в маленький файл в config/ryazhahand/flags/ и, пока его окно открыто, раз в
+    // 150 мс читает чужой (фоновый поток; оверлей при показе — сразу). Файл, который писал уже не тот процесс, не в счёт.
+    // - Касание внутри чужого окна — чужое: своё окно не прячется и отдаёт кнопки.
+    // - Касание внутри своего окна забирает кнопки. Окно, открытое позже, получает их сразу.
+    // - Касание мимо обоих окон прячет своё окно, как раньше.
+    // - Оверлей, пока панель sys-quick открыта, не отключает ей ввод (hid:sys) и не возвращает его игре, когда прячется:
+    //   игру держит панель. Закроется панель раньше оверлея — оверлей снова заберёт ввод у игры.
+    // Нет чужого окна (sys-quick не стоит или его панель закрыта) — всё как было.
+    //
+    // Окно оверлея тащится пальцем за шапку влево или вправо и встаёт к ближнему краю; место — right_alignment в
+    // config.ini Ryzhand, его читают все оверлеи при запуске.
+    namespace dock {
+        inline constexpr const char* FlagsDir          = "sdmc:/config/ryazhahand/flags/";
+        inline constexpr const char* OverlayWindowPath = "sdmc:/config/ryazhahand/flags/OVERLAY_WINDOW.flag";
+        inline constexpr const char* PanelWindowPath   = "sdmc:/config/ryazhahand/flags/SYS_QUICK_PANEL.flag";
+        inline constexpr u64 OverlayLoaderId = 0x420000000007E51AULL;   // nx-ovlloader
+        inline constexpr u64 OverlayAppletId = 0x010000000000100CULL;   // overlayDisp, у нас — sys-quick
+        inline constexpr s32 WindowWidth   = 448;
+        inline constexpr s32 HeaderHeight  = 73;    // шапка окна, выше первой строки списка
+        inline constexpr s32 DragThreshold = 24;
+        inline constexpr u64 ReadIntervalNs = 150'000'000ULL;
+
+        inline const char* ownPath()   { return overlayAppletMode ? PanelWindowPath : OverlayWindowPath; }
+        inline const char* otherPath() { return overlayAppletMode ? OverlayWindowPath : PanelWindowPath; }
+        inline u64 otherProgram()      { return overlayAppletMode ? OverlayLoaderId : OverlayAppletId; }
+
+        // Чужое окно (пишет фоновый поток, читают главный и requestForeground): левый край в координатах касаний
+        // 1280x720 и тик его показа.
+        inline std::atomic<bool> otherOpen{false};
+        inline std::atomic<s32>  otherX{0};
+        inline std::atomic<u64>  otherSerial{0};
+
+        // Своё окно: меняет главный поток, в файл пишет фоновый.
+        inline std::atomic<bool> ownOpen{false};
+        inline std::atomic<s32>  ownX{0};
+        inline std::atomic<u64>  ownSerial{0};
+        inline std::atomic<u32>  ownVersion{0};
+
+        // Кнопки у этого окна.
+        inline std::atomic<bool> buttons{true};
+        // Чужое окно открывалось, пока открыто своё (панели sys-quick — вернуть ввод игре, когда закроется).
+        inline std::atomic<bool> otherSeen{false};
+        // Окно тащат за шапку: файл перепишется, когда отпустят.
+        inline std::atomic<bool> dragging{false};
+        // Окно перенесли за шапку: 1 — влево, 2 — вправо; в config.ini пишет фоновый поток.
+        inline std::atomic<u8> savedSide{0};
+
+        // Окно — панель 448x720 (HUD монитора и полноэкранные режимы — не окно).
+        inline bool active() { return ult::correctFrameSize; }
+
+        inline bool insideOwn(s32 x) {
+            const s32 edge = static_cast<s32>(ult::layerEdge);
+            return x >= edge && x < edge + WindowWidth;
+        }
+
+        inline bool insideOther(s32 x) {
+            if (!otherOpen.load(std::memory_order_acquire)) return false;
+            const s32 left = otherX.load(std::memory_order_acquire);
+            return x >= left && x < left + WindowWidth;
+        }
+
+        inline bool hasButtons() { return buttons.load(std::memory_order_acquire); }
+
+        // Главный поток: окно показали, сдвинули или спрятали.
+        inline void publish(bool open) {
+            if (!active()) return;
+            ownX.store(static_cast<s32>(ult::layerEdge), std::memory_order_release);
+            if (open && !ownOpen.load(std::memory_order_acquire)) {
+                ownSerial.store(armGetSystemTick(), std::memory_order_release);
+                buttons.store(true, std::memory_order_release);
+                otherSeen.store(false, std::memory_order_release);
+            }
+            ownOpen.store(open, std::memory_order_release);
+            ownVersion.fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        inline void writeOwn() {
+            if (!ownOpen.load(std::memory_order_acquire)) {
+                std::remove(ownPath());
+                return;
+            }
+            static bool dirReady = false;
+            if (!dirReady) {
+                ult::createDirectory(FlagsDir);
+                dirReady = true;
+            }
+            u64 pid = 0;
+            svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
+            if (FILE* f = std::fopen(ownPath(), "w")) {
+                std::fprintf(f, "%llu %d %d %llu\n", static_cast<unsigned long long>(pid),
+                             static_cast<int>(ownX.load(std::memory_order_acquire)), static_cast<int>(WindowWidth),
+                             static_cast<unsigned long long>(ownSerial.load(std::memory_order_acquire)));
+                std::fclose(f);
+            }
+        }
+
+        // Чужое окно из файла; файл остался от процесса, которого уже нет (перезапуск, сбой), — окна нет.
+        inline void readOther() {
+            unsigned long long pid = 0, serial = 0;
+            int x = 0, width = 0;
+            bool open = false;
+            if (FILE* f = std::fopen(otherPath(), "r")) {
+                open = std::fscanf(f, "%llu %d %d %llu", &pid, &x, &width, &serial) == 4;
+                std::fclose(f);
+            }
+            if (open) {
+                u64 livePid = 0;
+                open = width > 0 && R_SUCCEEDED(pmdmntGetProcessId(&livePid, otherProgram())) && livePid == pid;
+            }
+            if (open) {
+                otherX.store(static_cast<s32>(x), std::memory_order_release);
+                otherSerial.store(static_cast<u64>(serial), std::memory_order_release);
+            }
+            otherOpen.store(open, std::memory_order_release);
+        }
+
+        // Фоновый поток, каждый проход: своё окно — в файл, чужое — из файла (пока своё открыто).
+        // true — чужое окно закрылось (оверлею снова забрать ввод у игры).
+        inline bool service(u64 nowNs) {
+            if (!active()) return false;
+            if (const u8 side = savedSide.exchange(0, std::memory_order_acq_rel))
+                ult::setIniFileValue(ult::RYZHAND_CONFIG_INI_PATH, ult::RYZHAND_PROJECT_NAME, "right_alignment",
+                                     side == 2 ? ult::TRUE_STR : ult::FALSE_STR);
+            const bool open = ownOpen.load(std::memory_order_acquire);
+            // Край сдвинули мимо publish (переключатель в настройках меню) — переписать.
+            if (open && !dragging.load(std::memory_order_acquire) &&
+                ownX.load(std::memory_order_acquire) != static_cast<s32>(ult::layerEdge)) {
+                ownX.store(static_cast<s32>(ult::layerEdge), std::memory_order_release);
+                ownVersion.fetch_add(1, std::memory_order_acq_rel);
+            }
+            static u32 written = 0;
+            const u32 version = ownVersion.load(std::memory_order_acquire);
+            if (version != written) {
+                written = version;
+                writeOwn();
+            }
+            static u64 lastReadNs = 0;
+            if (!open) {
+                lastReadNs = 0;
+                return false;
+            }
+            if (lastReadNs != 0 && nowNs - lastReadNs < ReadIntervalNs) return false;
+            lastReadNs = nowNs;
+            const bool wasOpen = otherOpen.load(std::memory_order_acquire);
+            const u64 wasSerial = otherSerial.load(std::memory_order_acquire);
+            readOther();
+            if (otherOpen.load(std::memory_order_acquire)) {
+                otherSeen.store(true, std::memory_order_release);
+                const u64 serial = otherSerial.load(std::memory_order_acquire);
+                // Чужое окно открылось позже своего — кнопки ему.
+                if ((!wasOpen || serial != wasSerial) && serial > ownSerial.load(std::memory_order_acquire))
+                    buttons.store(false, std::memory_order_release);
+                return false;
+            }
+            if (wasOpen) {
+                buttons.store(true, std::memory_order_release);
+                return true;
+            }
+            return false;
+        }
+
+        // Выход процесса: своего окна больше нет. Файл — всегда: окно могли спрятать прямо перед выходом (запуск другого
+        // оверлея), и фоновый поток, уже остановленный, его не стёр.
+        inline void clearOwn() {
+            if (!active()) return;
+            ownOpen.store(false, std::memory_order_release);
+            std::remove(ownPath());
+        }
+
+        // Слой — в координатах vi (cfg::ScreenWidth x cfg::ScreenHeight), касания — 1280x720.
+        inline void glassFollow() {
+            if (!ryzGpuSetLayerRect) return;
+            const float sw = float(cfg::ScreenWidth), sh = float(cfg::ScreenHeight);
+            const float rect[4] = { float(cfg::LayerPosX) / sw, float(cfg::LayerPosY) / sh,
+                                    float(cfg::LayerWidth) / (float(cfg::FramebufferWidth) * sw),
+                                    float(cfg::LayerHeight) / (float(cfg::FramebufferHeight) * sh) };
+            ryzGpuSetLayerRect(rect);
+        }
+
+        // Окно за шапку: слой идёт за пальцем.
+        inline void dragTo(s32 edge) {
+            dragging.store(true, std::memory_order_release);
+            edge = std::clamp(edge, 0, 1280 - WindowWidth);
+            ult::layerEdge = static_cast<u32>(edge);
+            const u32 maxX = cfg::ScreenWidth > cfg::LayerWidth ? static_cast<u32>(cfg::ScreenWidth - cfg::LayerWidth) : 0u;
+            const u32 x = std::min<u32>(static_cast<u32>(edge) * static_cast<u32>(cfg::ScreenWidth) / 1280u, maxX);
+            gfx::Renderer::get().setLayerPos(x, cfg::LayerPosY);
+            glassFollow();
+        }
+
+        // Отпустили: окно — к ближнему краю, туда же, куда его ставит запуск с right_alignment.
+        inline void drop() {
+            const bool right = static_cast<s32>(ult::layerEdge) + WindowWidth / 2 >= 640;
+            ult::useRightAlignment = right;
+            const auto [underscanH, underscanV] = gfx::getUnderscanPixels();
+            (void)underscanV;
+            const u32 x = right ? static_cast<u32>(std::max(0, 1280 - 32 - underscanH)) : 0u;
+            ult::layerEdge = right ? static_cast<u32>(1280 - WindowWidth) : 0u;
+            gfx::Renderer::get().setLayerPos(x, cfg::LayerPosY);
+            glassFollow();
+            savedSide.store(right ? 2 : 1, std::memory_order_release);
+            dragging.store(false, std::memory_order_release);
+            publish(true);
+        }
+    }
+
     // Overlay
     
     /**
@@ -13925,6 +14136,7 @@ namespace tsl {
             this->onShow();
 
             ult::isHidden.store(false);
+            dock::publish(true);
             
             if (ult::useHapticFeedback) {
                 // Skip the click if exit feedback (double click) is about to fire on the
@@ -13955,6 +14167,7 @@ namespace tsl {
                 // Immediately hide overlay
                 ult::isHidden.store(true);
                 this->m_shouldHide = true;
+                dock::publish(false);
                 return;
             }
             
@@ -13986,6 +14199,7 @@ namespace tsl {
             ult::isHidden.store(true);
             this->onHide();
         #endif
+            dock::publish(false);
             triggerRumbleClick.store(true, std::memory_order_release);
             signalFeedback();
         }
@@ -14305,6 +14519,87 @@ namespace tsl {
                 ult::stillTouching.store(false, std::memory_order_release);
                 ult::interruptedTouch.store(false, std::memory_order_release);
                 return;
+            }
+
+            // Окна на одном экране (tsl::dock): касание чужого окна — его, кнопки — у окна, которого коснулись последним;
+            // окно оверлея тащится за шапку.
+            if (dock::active()) {
+                static u8 dockTouch = 0;   // 0 — касания нет, 1 — своё или мимо, 2 — чужое, 3 — окно тащат
+                static bool dockHeader = false;
+                static bool dockHadButtons = true;
+                static s32 dockStartX = 0, dockStartY = 0, dockStartEdge = 0;
+                if (touchDetected) {
+                    const s32 tx = static_cast<s32>(touchPos.x), ty = static_cast<s32>(touchPos.y);
+                    if (dockTouch == 0) {
+                        dockStartX = tx;
+                        dockStartY = ty;
+                        dockStartEdge = static_cast<s32>(ult::layerEdge);
+                        const bool own = dock::insideOwn(tx);
+                        // Окна у одного края: верхний — оверлей.
+                        const bool other = dock::insideOther(tx) && (overlayAppletMode || !own);
+                        // Свайп от левого края открывает оверлей — панель sys-quick от него не прячется.
+                        const bool swipe = overlayAppletMode && !own && ult::useSwipeToOpen &&
+                                           tx <= 32 + static_cast<s32>(ult::swipeOffset);
+                        if (other || swipe) {
+                            dockTouch = 2;
+                            if (other) dock::buttons.store(false, std::memory_order_release);
+                        } else {
+                            dockTouch = 1;
+                            if (own) dock::buttons.store(true, std::memory_order_release);
+                            dockHeader = own && !overlayAppletMode && !ult::windowedLayerPixelPerfect &&
+                                         ty <= dock::HeaderHeight && !ult::runningInterpreter.load(std::memory_order_acquire);
+                        }
+                    } else if (dockTouch == 1 && dockHeader) {
+                        const s32 dx = tx - dockStartX, dy = ty - dockStartY;
+                        if (std::abs(dx) > dock::DragThreshold && std::abs(dx) > std::abs(dy)) {
+                            // Окно взяли за шапку: начатое касание элементы отпускают, нажатия шапки не будет.
+                            if (oldTouchDetected) {
+                                if (auto* top = currentGui->getTopElement())
+                                    top->onTouch(elm::TouchEvent::Release, oldTouchPos.x, oldTouchPos.y,
+                                                 oldTouchPos.x, oldTouchPos.y, initialTouchPos.x, initialTouchPos.y);
+                            }
+                            lastSimulatedTouch.fill(false);
+                            ult::touchingBack.store(false, std::memory_order_release);
+                            ult::touchingSelect.store(false, std::memory_order_release);
+                            ult::touchingNextPage.store(false, std::memory_order_release);
+                            ult::touchingMenu.store(false, std::memory_order_release);
+                            dockTouch = 3;
+                        }
+                    }
+                    if (dockTouch == 3) {
+                        dock::dragTo(dockStartEdge + (tx - dockStartX));
+                        return;
+                    }
+                    if (dockTouch == 2) return;
+                } else if (dockTouch != 0) {
+                    const u8 ended = dockTouch;
+                    dockTouch = 0;
+                    dockHeader = false;
+                    if (ended == 3) {
+                        dock::drop();
+                        // Кадры перетаскивания до жестов не доходили: касание закончено без нажатий.
+                        lastSimulatedTouch.fill(false);
+                        oldTouchDetected = false;
+                        oldTouchPos = { 0 };
+                        initialTouchPos = { 0 };
+                        touchEvent = elm::TouchEvent::None;
+                        oldTouchEvent = elm::TouchEvent::None;
+                        ult::stillTouching.store(false, std::memory_order_release);
+                        ult::interruptedTouch.store(false, std::memory_order_release);
+                        elm::Element::setInputMode(InputMode::Controller);
+                        return;
+                    }
+                    if (ended == 2) return;
+                }
+                // Кнопки у чужого окна: своё их не видит и не подсвечивает выбранный пункт.
+                const bool haveButtons = dock::hasButtons();
+                if (!haveButtons && dockHadButtons) currentGui->removeFocus();
+                dockHadButtons = haveButtons;
+                if (!haveButtons) {
+                    keysDown = 0;
+                    keysHeld = 0;
+                    if (!touchDetected) return;
+                }
             }
 
             auto currentFocus = currentGui->getFocusedElement();
@@ -15237,6 +15532,12 @@ namespace tsl {
 
                 u64 nowTick = armGetSystemTick();
                 u64 nowNs = armTicksToNs(nowTick);
+
+                // Окна на одном экране: своё — в файл, чужое — из файла. Панель sys-quick закрылась, а оверлей открыт —
+                // am вернул ввод игре: забрать его снова, как после HOME.
+                if (dock::service(nowNs) && !overlayAppletMode && shData->overlayOpen.load(std::memory_order_acquire) &&
+                    ult::currentForeground.load(std::memory_order_acquire))
+                    ult::foregroundReassertStartTick.store(nowTick, std::memory_order_release);
 
             #if IS_OVERLAY_APPLET_DIRECTIVE
                 {
@@ -17234,6 +17535,7 @@ namespace tsl {
             // PSC-поллер сна не запускается (см. выше) — останавливать нечего.
             
             // Cleanup overlay resources
+            dock::clearOwn();
             hlp::requestForeground(false);
             overlay->exitScreen();
             overlay->exitServices();
