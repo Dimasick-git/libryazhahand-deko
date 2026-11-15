@@ -87,7 +87,8 @@ void run(void*) {
     unsigned misses = 0, statsLines = 0;
     u64 statsTick = armGetSystemTick();
     while (g_run.load(std::memory_order_acquire)) {
-        if (nsSince(g_frameTick.load(std::memory_order_acquire)) > IdleNs) {
+        // Оверлей спрятан или «Размытие GPU» выключено — регистры дисплея не читаем, буфер не ищем.
+        if (!glass::enabled() || nsSince(g_frameTick.load(std::memory_order_acquire)) > IdleNs) {
             svcSleepThread(50'000'000);
             continue;
         }

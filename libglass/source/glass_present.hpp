@@ -14,9 +14,13 @@ namespace ryz::glass {
 // память видеочипа — в отдельном запасе (glass_heap.hpp). Tesla зовёт модуль через слабые функции ryzGpu* (tesla.hpp):
 // оверлей без USING_GLASS_DIRECTIVE их не содержит.
 // Ошибки — sdmc:/config/ryazhahand/glass.log; sdmc:/config/ryazhahand/glass_off.flag выключает видеочип совсем.
+// «Размытие GPU» (ключ glass_blur) выключено — обычный оверлей видеочип не готовит; меню Ryzhand и системный апплет
+// готовят, но окно отдают ему и захватывают фон, только когда стекло включат (переключается на лету).
 
 // В начале tsl::loop (ryzGpuConfigure): запас памяти и nvdrv (transfer memory, служба) — до первого nvInitialize.
 void configure();
+// «Размытие GPU» сейчас (ryzGlassSetEnabled); из любого потока.
+bool enabled();
 // Строка в журнал ошибок с временем от запуска оверлея; из любого потока.
 void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 

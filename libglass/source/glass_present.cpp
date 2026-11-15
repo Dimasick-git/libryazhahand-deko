@@ -134,6 +134,7 @@ struct State {
     bool cachedBlur = false;
     bool captureThisFrame = false;
     bool capturePaused = false;
+    bool blurOn = false;   // «Размытие GPU» на этот кадр: решает ryzGpuBegin, ryzGpuEnd следует ему
     unsigned captureChanges = 0;
     unsigned liveFrames = 0, keptFrames = 0;   // кадры с живым фоном и с прежним размытием — для журнала
     unsigned scanWaits = 0, scanWaitMaxUs = 0; // кадры, где захват ждал начала кадра дисплея, и самое долгое ожидание
@@ -371,8 +372,9 @@ void initThread(void*) {
         log("GPU preparation %s after %llu ms: frames via libnx", ok ? "too slow" : "failed",
             (unsigned long long)g_prepareMs);
     // Буфер дисплея ищется сразу, ещё до перехвата окна: к первому кадру через видеочип фон уже найден, и оверлей
-    // появляется сразу со стеклом. Верх поиска — номер своего последнего блока (создан только что).
-    if (ok && g_prepareMs <= TakeoverMaxPrepareMs)
+    // появляется сразу со стеклом. Верх поиска — номер своего последнего блока (создан только что). При выключенном
+    // «Размытии GPU» не ищется: захват начнётся, когда стекло включат и окно перейдёт к видеочипу (ryzGpuAttach).
+    if (ok && g_prepareMs <= TakeoverMaxPrepareMs && g_enabled.load(std::memory_order_relaxed))
         backdrop::start(ryzDkMemBlockId(g.uiMem), ryzDkMemBlockId(g.descMem), g.census, g_job.width, g_job.height);
     g_job.result.store(ok ? 1 : -1, std::memory_order_release);
 }
@@ -505,9 +507,11 @@ void configure() {
     // «Размытие GPU» выключено в настройках темы меню — оверлей как без стекла: кадры через libnx.
     const bool requested = ult::parseValueFromIniSection(ult::RYZHAND_CONFIG_INI_PATH, ult::RYZHAND_PROJECT_NAME, "glass_blur") != "false";
     g_enabled.store(requested, std::memory_order_relaxed);
-#if IS_OVERLAY_APPLET_DIRECTIVE
-    // Системный апплет не перезапускается до выключения консоли: видеочип готовим и при выключенном «Размытии GPU»,
-    // переключатель в Ryzhand потом включает стекло на лету (ryzGlassSetEnabled).
+#if IS_OVERLAY_APPLET_DIRECTIVE || IS_LAUNCHER_DIRECTIVE
+    // Переключатель щёлкают, пока работают меню Ryzhand (он в его настройках темы) и системный апплет (тот живёт до
+    // выключения консоли): у них видеочип готовится и при выключенном «Размытии GPU», и стекло включается на лету
+    // (ryzGlassSetEnabled). Пока оно выключено, кадры идут через libnx (ryzGpuReady) и фон не захватывается.
+    if (!requested) log("glass: GPU blur off, GPU prepared to switch it on live");
 #else
     if (!requested) return;
 #endif
@@ -528,6 +532,8 @@ void configure() {
     }
     g.configured = true;
 }
+
+bool enabled() { return g_enabled.load(std::memory_order_relaxed); }
 
 }  // namespace ryz::glass
 
@@ -563,7 +569,13 @@ extern "C" void ryzDkMessage(const char* message) { log("deko3d: %s", message); 
 
 extern "C" void ryzGpuConfigure(void) { configure(); }
 
-extern "C" void ryzGlassSetEnabled(bool on) { g_enabled.store(on, std::memory_order_relaxed); }
+extern "C" void ryzGlassSetEnabled(bool on) {
+    if (g_enabled.exchange(on, std::memory_order_relaxed) == on) return;
+    // Включили, а видеочип при запуске не готовили (glass_off.flag, не хватило памяти, обычный оверлей запущен без
+    // стекла) — стекло будет только со следующего запуска; в журнале видно, почему переключатель не подействовал.
+    log(!on ? "glass: GPU blur off"
+            : g.configured ? "glass: GPU blur on" : "glass: GPU blur on, but the GPU was not prepared at launch");
+}
 extern "C" bool ryzGlassBackdropReady(void) { return g.haveFrame && !g.lost; }
 extern "C" bool ryzGlassIsEnabled(void) { return g_enabled.load(std::memory_order_relaxed); }
 
@@ -583,9 +595,12 @@ extern "C" void ryzGpuStart(NWindow*, u32 width, u32 height, const float layerRe
 }
 
 extern "C" bool ryzGpuReady(void) {
-    // Зовёт Renderer в начале каждого кадра, пока кадры идут через libnx. Первый кадр оверлея ждёт подготовку
-    // видеочипа, чтобы оверлей сразу появился со стеклом, а не с обычным фоном темы. Не дольше HoldPrepareNs, дальше —
-    // кадры через libnx.
+    // Зовёт Renderer в начале каждого кадра, пока кадры идут через libnx. «Размытие GPU» выключено (меню и апплет готовят
+    // видеочип и тогда) — окно остаётся у libnx, кадры как без стекла; включат — окно перейдёт к видеочипу на ближайшей
+    // границе кадра.
+    if (!g_enabled.load(std::memory_order_relaxed)) return false;
+    // Первый кадр оверлея ждёт подготовку видеочипа, чтобы оверлей сразу появился со стеклом, а не с обычным фоном
+    // темы. Не дольше HoldPrepareNs, дальше — кадры через libnx.
     static bool first = true;
     if (first) {
         first = false;
@@ -613,7 +628,7 @@ extern "C" bool ryzGpuAttach(NWindow* window, void** buffer, u32* bufferSize) {
     *buffer = g.uiMem.getCpuAddr();
     *bufferSize = g.uiBytes;
     // Фон под стекло — буфер, который показывает дисплей; поиск начат ещё при подготовке (initThread), здесь — на случай,
-    // если тогда не поднялся. Не поднялся и тут — кадры без стекла.
+    // если тогда не поднялся или стекло было выключено. Не поднялся и тут — кадры без стекла.
     backdrop::start(ryzDkMemBlockId(g.uiMem), ryzDkMemBlockId(g.descMem), g.census, g_job.width, g_job.height);
     return true;
 }
@@ -639,23 +654,27 @@ extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
     }
     // Буфер дисплея импортируется здесь: видеочип прошлый кадр закончил, список захвата можно переписать.
     backdrop::frameShown();
+    // «Размытие GPU» на этот кадр. Выключили — прежнее размытие не держим: включат снова, и до свежего захвата будет
+    // фон темы, а не давний кадр.
+    g.blurOn = g_enabled.load(std::memory_order_relaxed);
+    if (!g.blurOn) g.cachedBlur = false;
     // Первый кадр через видеочип ждёт найденный буфер дисплея (по подсказке — миллисекунды), чтобы оверлей сразу
     // появился со стеклом. Не дольше HoldBackdropNs.
-    if (g.frames == 0) {
+    if (g.frames == 0 && g.blurOn) {
         const u64 holdStart = armGetSystemTick();
         while (!backdrop::latest(g.frame) && armTicksToNs(armGetSystemTick() - holdStart) < HoldBackdropNs)
             svcSleepThread(2'000'000);
     }
     backdrop::Frame candidate;
-    g.captureThisFrame = g_enabled.load(std::memory_order_relaxed) && backdrop::latest(candidate) &&
-                         backdrop::refresh(candidate) && ensureSource(candidate);
+    g.captureThisFrame = g.blurOn && backdrop::latest(candidate) && backdrop::refresh(candidate) &&
+                         ensureSource(candidate);
     if (g.captureThisFrame) g.frame = candidate;
     const bool paused = g.cachedBlur && !g.captureThisFrame;
-    if (paused != g.capturePaused && g.captureChanges++ < 8)
+    if (g.blurOn && paused != g.capturePaused && g.captureChanges++ < 8)
         log(paused ? "glass: capture paused (no committed frame or overlay plane), keeping last GPU blur"
                    : "glass: live capture resumed");
     g.capturePaused = paused;
-    g.haveFrame = g_enabled.load(std::memory_order_relaxed) && (g.captureThisFrame || g.cachedBlur);
+    g.haveFrame = g.blurOn && (g.captureThisFrame || g.cachedBlur);
     // Стекло решается до отрисовки: Tesla рисует фон темы с этой альфой, шейдер кладёт его на размытый кадр игры.
     *backgroundAlpha = g.haveFrame ? GlassBackgroundAlpha : 0xFF;
     return g.uiMem.getCpuAddr();
@@ -678,8 +697,9 @@ extern "C" void ryzGpuEnd(void) {
         }
         if (!backdrop::refresh(g.frame)) g.captureThisFrame = false;
     }
-    // Параметры: видеочип прошлый кадр закончил (ryzGpuBegin), блоки некэшируемые — пишутся сразу.
-    g.haveFrame = g_enabled.load(std::memory_order_relaxed) && (g.captureThisFrame || g.cachedBlur);
+    // Параметры: видеочип прошлый кадр закончил (ryzGpuBegin), блоки некэшируемые — пишутся сразу. Переключатель —
+    // каким был в начале кадра: под него Tesla уже нарисовала фон темы.
+    g.haveFrame = g.blurOn && (g.captureThisFrame || g.cachedBlur);
     Params params{};
     params.panel[0] = 1.0f / float(g_job.width);
     params.panel[1] = 1.0f / float(g_job.height);
