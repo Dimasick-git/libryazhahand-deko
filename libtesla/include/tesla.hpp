@@ -14037,6 +14037,54 @@ namespace tsl {
             dragging.store(false, std::memory_order_release);
             publish(true);
         }
+
+        // HOME при открытом окне оверлея (фоновый поток): короткое нажатие уводит в HOME — окно прячется, когда кнопку
+        // отпустят; долгое открывает быстрые настройки — окно прячется в тот момент, когда откроется панель sys-quick
+        // (нет её — через 1,6 с удержания). Раньше окно пряталось на самом нажатии, задолго до панели.
+        // Нажатие и отпускание видны по состоянию кнопки HOME (его включает overlayDisp), а нет его — по событию
+        // hid:sys, которое приходит и на нажатие, и на отпускание.
+        inline constexpr u64 HomeLongFallbackNs = 1'600'000'000ULL;
+        inline u64  homeHoldStartNs = 0;
+        inline u64  homeHoldPanelSerial = 0;
+        inline bool homeHoldSawDown = false;
+        inline bool homeHoldReleaseEvent = false;
+
+        // Событие HOME. false — окно ждать не может (не панель 448x720), прятать сразу, как раньше.
+        inline bool homeEvent(u64 nowNs) {
+            if (!active()) return false;
+            if (homeHoldStartNs != 0) {
+                homeHoldReleaseEvent = true;
+                return true;
+            }
+            homeHoldStartNs = nowNs;
+            homeHoldSawDown = false;
+            homeHoldReleaseEvent = false;
+            readOther();
+            homeHoldPanelSerial = otherOpen.load(std::memory_order_acquire) ? otherSerial.load(std::memory_order_acquire) : 0;
+            return true;
+        }
+
+        // Каждый проход фонового потока. true — окно пора прятать.
+        inline bool homeHoldDue(u64 nowNs, bool overlayOpen) {
+            if (homeHoldStartNs == 0) return false;
+            if (!overlayOpen) {
+                homeHoldStartNs = 0;
+                return false;
+            }
+            HidHomeButtonState state{};
+            const bool known = hidGetHomeButtonStates(&state, 1) != 0;
+            const bool down = known && (state.buttons & 1) != 0;
+            if (down) homeHoldSawDown = true;
+            const u64 held = nowNs - homeHoldStartNs;
+            // Нажатие видно в состоянии кнопки — отпускание по нему же; не видно (состояние не обновляют) — по событию.
+            const bool released = (known && homeHoldSawDown) ? !down : homeHoldReleaseEvent;
+            readOther();
+            const bool panelOpened = otherOpen.load(std::memory_order_acquire) &&
+                                     otherSerial.load(std::memory_order_acquire) != homeHoldPanelSerial;
+            if (!panelOpened && !released && held < HomeLongFallbackNs) return false;
+            homeHoldStartNs = 0;
+            return true;
+        }
     }
 
     // Overlay
@@ -15538,6 +15586,12 @@ namespace tsl {
                 if (dock::service(nowNs) && !overlayAppletMode && shData->overlayOpen.load(std::memory_order_acquire) &&
                     ult::currentForeground.load(std::memory_order_acquire))
                     ult::foregroundReassertStartTick.store(nowTick, std::memory_order_release);
+            #if !IS_STATUS_MONITOR_DIRECTIVE
+                if (!overlayAppletMode && dock::homeHoldDue(nowNs, shData->overlayOpen.load(std::memory_order_acquire))) {
+                    tsl::Overlay::get()->hide();
+                    shData->overlayOpen = false;
+                }
+            #endif
 
             #if IS_OVERLAY_APPLET_DIRECTIVE
                 {
@@ -16394,8 +16448,11 @@ namespace tsl {
         #else
                     if (idx == WaiterObject_HomeButton || idx == WaiterObject_PowerButton) { // Changed condition to exclude capture button
                         if (!tsl::overlayAppletMode && shData->overlayOpen && !disableHiding) { // overlay applet: HOME/power release must not close the quick menu; am sends short HOME as msg 20
-                            tsl::Overlay::get()->hide();
-                            shData->overlayOpen = false;
+                            // HOME: окно спрячется по отпусканию или вместе с открытием быстрых настроек (tsl::dock).
+                            if (idx != WaiterObject_HomeButton || !dock::homeEvent(armTicksToNs(armGetSystemTick()))) {
+                                tsl::Overlay::get()->hide();
+                                shData->overlayOpen = false;
+                            }
                         } else if (idx == WaiterObject_HomeButton && disableHiding) {
                             // Game session — normal hide is suppressed.  Signal the player
                             // GUI to release foreground (if held) so HID returns to the
