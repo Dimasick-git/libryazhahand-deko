@@ -500,6 +500,15 @@ void log(const char* fmt, ...) {
 
 void configure() {
     g_t0 = armGetSystemTick();
+    // Оверлей в меню HOME (второй загрузчик 0x420000000007E51C) — без стекла: видеопамять на второй процесс не тратим.
+    {
+        u64 programId = 0;
+        if (R_SUCCEEDED(svcGetInfo(&programId, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) && programId == 0x420000000007E51CULL) {
+            g_enabled.store(false, std::memory_order_relaxed);
+            log("overlay in the HOME menu: no GPU blur");
+            return;
+        }
+    }
     if (FILE* f = std::fopen(OffPath, "r")) {
         std::fclose(f);
         return;

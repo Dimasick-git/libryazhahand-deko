@@ -1360,6 +1360,18 @@ namespace tsl {
     #define TSL_VI_REQUIRE(step, expr) ASSERT_FATAL(expr)
     #define TSL_LAYER_ARUID 0
 #endif
+
+    /// Оверлей поднят вторым загрузчиком (0x420000000007E51C): он живёт в меню HOME, справа, вместе с панелью
+    /// sys-quick (tsl::dock).
+    inline bool overlayDockedMode() {
+        static int value = -1;
+        if (value < 0) {
+            u64 programId = 0;
+            value = (!overlayAppletMode && R_SUCCEEDED(svcGetInfo(&programId, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) &&
+                     programId == 0x420000000007E51CULL) ? 1 : 0;
+        }
+        return value == 1;
+    }
     
     // Helpers
     
@@ -5424,6 +5436,7 @@ namespace tsl {
             #if IS_OVERLAY_APPLET_DIRECTIVE
                 ult::useRightAlignment = true;
             #endif
+                if (overlayDockedMode()) ult::useRightAlignment = true;   // оверлей в меню HOME — справа, с панелью
 
                 cfg::LayerPosX = 0;
                 cfg::LayerPosY = 0;
@@ -13830,36 +13843,45 @@ namespace tsl {
     };
     
 
-    // ── Окна на одном экране: оверлей и панель sys-quick ──────────────────────
+    // ── Окна на одном экране: оверлей, панель sys-quick и оверлей в меню HOME ─
     //
-    // Оверлеи (ovlloader) и sys-quick (системный апплет вместо overlayDisp) — разные процессы, касания видят оба.
-    // Каждый пишет, где открыто его окно, в маленький файл в config/ryazhahand/flags/ и, пока его окно открыто, раз в
-    // 150 мс читает чужой (фоновый поток; оверлей при показе — сразу). Файл, который писал уже не тот процесс, не в счёт.
-    // - Касание внутри чужого окна — чужое: своё окно не прячется и отдаёт кнопки.
+    // Оверлеи (ovlloader), sys-quick (системный апплет вместо overlayDisp) и второй загрузчик (0x420000000007E51C — оверлей,
+    // перенесённый в меню HOME) — разные процессы, касания видят все. Каждый пишет, где открыто его окно, в маленький файл
+    // в config/ryazhahand/flags/ и читает чужие (фоновый поток: пока своё окно открыто — раз в 150 мс; оверлей в меню
+    // HOME — всегда, раз в 100 мс, он показывается вместе с панелью). Файл процесса, которого уже нет, не в счёт; свои
+    // файлы процесс стирает при запуске.
+    // - Касание внутри чужого окна — чужое: своё окно не прячется и отдаёт кнопки. Окна у одного края: сверху оверлей,
+    //   панель под ним.
     // - Касание внутри своего окна забирает кнопки. Окно, открытое позже, получает их сразу.
-    // - Касание мимо обоих окон прячет своё окно, как раньше.
-    // - Оверлей, пока панель sys-quick открыта, не отключает ей ввод (hid:sys) и не возвращает его игре, когда прячется:
-    //   игру держит панель. Закроется панель раньше оверлея — оверлей снова заберёт ввод у игры.
-    // Нет чужого окна (sys-quick не стоит или его панель закрыта) — всё как было.
+    // - Касание мимо всех окон прячет своё окно, как раньше.
+    // - Пока панель sys-quick открыта, оверлей не отнимает у неё ввод (hid:sys), а возвращает, и не возвращает ввод игре,
+    //   когда прячется: игру держит панель. Закроется панель раньше оверлея — оверлей снова заберёт ввод у игры.
+    // Нет чужих окон — всё как было.
     //
-    // Окно оверлея тащится пальцем за шапку влево или вправо и встаёт к ближнему краю; место — right_alignment в
-    // config.ini Ryzhand, его читают все оверлеи при запуске.
+    // Перенос: окно оверлея тащится пальцем (за шапку, подержав палец или двумя пальцами) и встаёт к ближнему краю, место —
+    // right_alignment в config.ini Ryzhand. Брошенное на открытую панель sys-quick переезжает в меню HOME: второй загрузчик
+    // поднимает тот же оверлей справа, первый возвращается к Ryzhand — два оверлея сразу. Оверлей в меню HOME
+    // показывается и прячется вместе с панелью, B на его первой странице сворачивает его до следующего открытия меню,
+    // брошенный влево — возвращается в первый загрузчик.
     namespace dock {
         inline constexpr const char* FlagsDir          = "sdmc:/config/ryazhahand/flags/";
         inline constexpr const char* OverlayWindowPath = "sdmc:/config/ryazhahand/flags/OVERLAY_WINDOW.flag";
         inline constexpr const char* PanelWindowPath   = "sdmc:/config/ryazhahand/flags/SYS_QUICK_PANEL.flag";
+        inline constexpr const char* DockedWindowPath  = "sdmc:/config/ryazhahand/flags/DOCKED_WINDOW.flag";
+        inline constexpr const char* HomeHeldPath      = "sdmc:/config/ryazhahand/flags/HOME_HELD.flag";
+        inline constexpr const char* DockRequestPath   = "sdmc:/config/ryazhahand/flags/DOCK_REQUEST";
+        inline constexpr const char* UndockRequestPath = "sdmc:/config/ryazhahand/flags/UNDOCK_REQUEST";
         inline constexpr u64 OverlayLoaderId = 0x420000000007E51AULL;   // nx-ovlloader
+        inline constexpr u64 DockLoaderId    = 0x420000000007E51CULL;   // второй загрузчик: оверлей в меню HOME
         inline constexpr u64 OverlayAppletId = 0x010000000000100CULL;   // overlayDisp, у нас — sys-quick
         inline constexpr s32 WindowWidth   = 448;
-        inline constexpr s32 HeaderHeight  = 73;    // шапка окна, выше первой строки списка
         inline constexpr s32 DragThreshold = 24;
-        inline constexpr u64 ReadIntervalNs = 150'000'000ULL;
+        inline constexpr u64 ReadIntervalNs       = 150'000'000ULL;
+        inline constexpr u64 DockedReadIntervalNs = 100'000'000ULL;
+        inline constexpr u64 HoldToMoveNs         = 450'000'000ULL;   // подержать палец, чтобы взять окно не за шапку
 
-        inline constexpr const char* HomeHeldPath      = "sdmc:/config/ryazhahand/flags/HOME_HELD.flag";
-        inline constexpr u64 HoldToMoveNs = 450'000'000ULL;   // подержать палец, чтобы взять окно не за шапку
-
-        // Журнал переноса и HOME — при config/sys-quick/debug.flag: оверлей пишет config/ryazhahand/dock.log,
-        // апплет — config/sys-quick/dock.log.
+        // Журнал переноса и HOME — при config/sys-quick/debug.flag: оверлей пишет config/ryazhahand/dock.log (оверлей в
+        // меню HOME — dock-home.log), апплет — config/sys-quick/dock.log.
         inline void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
         inline void log(const char* fmt, ...) {
             static int enabled = -1;
@@ -13869,7 +13891,10 @@ namespace tsl {
                 if (flag) std::fclose(flag);
             }
             if (!enabled) return;
-            FILE* f = std::fopen(overlayAppletMode ? "sdmc:/config/sys-quick/dock.log" : "sdmc:/config/ryazhahand/dock.log", "a");
+            const char* path = overlayAppletMode   ? "sdmc:/config/sys-quick/dock.log"
+                             : overlayDockedMode() ? "sdmc:/config/ryazhahand/dock-home.log"
+                                                   : "sdmc:/config/ryazhahand/dock.log";
+            FILE* f = std::fopen(path, "a");
             if (!f) return;
             std::fprintf(f, "[%010llu] ", static_cast<unsigned long long>(armTicksToNs(armGetSystemTick()) / 1000000ULL));
             va_list args;
@@ -13880,15 +13905,31 @@ namespace tsl {
             std::fclose(f);
         }
 
-        inline const char* ownPath()   { return overlayAppletMode ? PanelWindowPath : OverlayWindowPath; }
-        inline const char* otherPath() { return overlayAppletMode ? OverlayWindowPath : PanelWindowPath; }
-        inline u64 otherProgram()      { return overlayAppletMode ? OverlayLoaderId : OverlayAppletId; }
+        // Оверлей поднят вторым загрузчиком — живёт в меню HOME.
+        inline bool docked() { return overlayDockedMode(); }
 
-        // Чужое окно (пишет фоновый поток, читают главный и requestForeground): левый край в координатах касаний
-        // 1280x720 и тик его показа.
-        inline std::atomic<bool> otherOpen{false};
-        inline std::atomic<s32>  otherX{0};
-        inline std::atomic<u64>  otherSerial{0};
+        inline const char* ownPath() {
+            return overlayAppletMode ? PanelWindowPath : docked() ? DockedWindowPath : OverlayWindowPath;
+        }
+
+        // Чужие окна этого процесса: файл, программа, которая его пишет, и панель ли это.
+        struct OtherSpec { const char* path; u64 program; bool panel; };
+        inline constexpr int OtherCount = 2;
+        inline OtherSpec otherSpec(int i) {
+            if (overlayAppletMode)
+                return i == 0 ? OtherSpec{ OverlayWindowPath, OverlayLoaderId, false } : OtherSpec{ DockedWindowPath, DockLoaderId, false };
+            if (docked())
+                return i == 0 ? OtherSpec{ PanelWindowPath, OverlayAppletId, true } : OtherSpec{ OverlayWindowPath, OverlayLoaderId, false };
+            return i == 0 ? OtherSpec{ PanelWindowPath, OverlayAppletId, true } : OtherSpec{ DockedWindowPath, DockLoaderId, false };
+        }
+
+        // Пишет фоновый поток, читают главный и requestForeground: левый край в координатах касаний 1280x720, тик показа.
+        struct OtherState {
+            std::atomic<bool> open{false};
+            std::atomic<s32>  x{0};
+            std::atomic<u64>  serial{0};
+        };
+        inline OtherState others[OtherCount];
 
         // Своё окно: меняет главный поток, в файл пишет фоновый.
         inline std::atomic<bool> ownOpen{false};
@@ -13900,10 +13941,12 @@ namespace tsl {
         inline std::atomic<bool> buttons{true};
         // Чужое окно открывалось, пока открыто своё (панели sys-quick — вернуть ввод игре, когда закроется).
         inline std::atomic<bool> otherSeen{false};
-        // Окно тащат за шапку: файл перепишется, когда отпустят.
+        // Окно тащат: файл перепишется, когда отпустят.
         inline std::atomic<bool> dragging{false};
-        // Окно перенесли за шапку: 1 — влево, 2 — вправо; в config.ini пишет фоновый поток.
+        // Окно перенесли: 1 — влево, 2 — вправо; в config.ini пишет фоновый поток.
         inline std::atomic<u8> savedSide{0};
+        // Оверлей в меню HOME свёрнут кнопкой B — до следующего открытия меню.
+        inline std::atomic<bool> dockedMinimized{false};
 
         // Окно — панель 448x720 (HUD монитора и полноэкранные режимы — не окно).
         inline bool active() { return ult::correctFrameSize; }
@@ -13914,9 +13957,26 @@ namespace tsl {
         }
 
         inline bool insideOther(s32 x) {
-            if (!otherOpen.load(std::memory_order_acquire)) return false;
-            const s32 left = otherX.load(std::memory_order_acquire);
-            return x >= left && x < left + WindowWidth;
+            for (int i = 0; i < OtherCount; ++i) {
+                if (!others[i].open.load(std::memory_order_acquire)) continue;
+                const s32 left = others[i].x.load(std::memory_order_acquire);
+                if (x >= left && x < left + WindowWidth) return true;
+            }
+            return false;
+        }
+
+        // Панель sys-quick открыта (для оверлеев; апплету — false).
+        inline bool panelOpen() {
+            for (int i = 0; i < OtherCount; ++i)
+                if (otherSpec(i).panel && others[i].open.load(std::memory_order_acquire)) return true;
+            return false;
+        }
+
+        inline u64 panelSerial() {
+            for (int i = 0; i < OtherCount; ++i)
+                if (otherSpec(i).panel && others[i].open.load(std::memory_order_acquire))
+                    return others[i].serial.load(std::memory_order_acquire);
+            return 0;
         }
 
         inline bool hasButtons() { return buttons.load(std::memory_order_acquire); }
@@ -13934,16 +13994,19 @@ namespace tsl {
             ownVersion.fetch_add(1, std::memory_order_acq_rel);
         }
 
+        inline void prepareFlagsDir() {
+            static bool ready = false;
+            if (ready) return;
+            ult::createDirectory(FlagsDir);
+            ready = true;
+        }
+
         inline void writeOwn() {
             if (!ownOpen.load(std::memory_order_acquire)) {
                 std::remove(ownPath());
                 return;
             }
-            static bool dirReady = false;
-            if (!dirReady) {
-                ult::createDirectory(FlagsDir);
-                dirReady = true;
-            }
+            prepareFlagsDir();
             u64 pid = 0;
             svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
             if (FILE* f = std::fopen(ownPath(), "w")) {
@@ -13954,30 +14017,35 @@ namespace tsl {
             }
         }
 
-        // Чужое окно из файла; файл остался от процесса, которого уже нет (перезапуск, сбой), — окна нет.
+        // Чужие окна из файлов; файл остался от процесса, которого уже нет (перезапуск, сбой), — окна нет.
         inline void readOther() {
-            unsigned long long pid = 0, serial = 0;
-            int x = 0, width = 0;
-            bool open = false;
-            if (FILE* f = std::fopen(otherPath(), "r")) {
-                open = std::fscanf(f, "%llu %d %d %llu", &pid, &x, &width, &serial) == 4;
-                std::fclose(f);
+            for (int i = 0; i < OtherCount; ++i) {
+                const OtherSpec spec = otherSpec(i);
+                unsigned long long pid = 0, serial = 0;
+                int x = 0, width = 0;
+                bool open = false;
+                if (FILE* f = std::fopen(spec.path, "r")) {
+                    open = std::fscanf(f, "%llu %d %d %llu", &pid, &x, &width, &serial) == 4;
+                    std::fclose(f);
+                }
+                if (open) {
+                    u64 livePid = 0;
+                    open = width > 0 && R_SUCCEEDED(pmdmntGetProcessId(&livePid, spec.program)) && livePid == pid;
+                }
+                if (open) {
+                    others[i].x.store(static_cast<s32>(x), std::memory_order_release);
+                    others[i].serial.store(static_cast<u64>(serial), std::memory_order_release);
+                }
+                others[i].open.store(open, std::memory_order_release);
             }
-            if (open) {
-                u64 livePid = 0;
-                open = width > 0 && R_SUCCEEDED(pmdmntGetProcessId(&livePid, otherProgram())) && livePid == pid;
-            }
-            if (open) {
-                otherX.store(static_cast<s32>(x), std::memory_order_release);
-                otherSerial.store(static_cast<u64>(serial), std::memory_order_release);
-            }
-            otherOpen.store(open, std::memory_order_release);
         }
 
-        // Фоновый поток, каждый проход: своё окно — в файл, чужое — из файла (пока своё открыто).
-        // true — чужое окно закрылось (оверлею снова забрать ввод у игры).
-        inline bool service(u64 nowNs) {
-            if (!active()) return false;
+        // Что заметил проход фонового потока.
+        inline constexpr u32 PanelClosed = 1, PanelOpened = 2;
+
+        // Фоновый поток, каждый проход: своё окно — в файл, чужие — из файлов.
+        inline u32 service(u64 nowNs) {
+            if (!active()) return 0;
             if (const u8 side = savedSide.exchange(0, std::memory_order_acq_rel))
                 ult::setIniFileValue(ult::RYZHAND_CONFIG_INI_PATH, ult::RYZHAND_PROJECT_NAME, "right_alignment",
                                      side == 2 ? ult::TRUE_STR : ult::FALSE_STR);
@@ -13995,28 +14063,38 @@ namespace tsl {
                 writeOwn();
             }
             static u64 lastReadNs = 0;
-            if (!open) {
+            if (!open && !docked()) {
                 lastReadNs = 0;
-                return false;
+                return 0;
             }
-            if (lastReadNs != 0 && nowNs - lastReadNs < ReadIntervalNs) return false;
+            if (lastReadNs != 0 && nowNs - lastReadNs < (docked() ? DockedReadIntervalNs : ReadIntervalNs)) return 0;
             lastReadNs = nowNs;
-            const bool wasOpen = otherOpen.load(std::memory_order_acquire);
-            const u64 wasSerial = otherSerial.load(std::memory_order_acquire);
+            bool wasOpen[OtherCount];
+            u64 wasSerial[OtherCount];
+            for (int i = 0; i < OtherCount; ++i) {
+                wasOpen[i] = others[i].open.load(std::memory_order_acquire);
+                wasSerial[i] = others[i].serial.load(std::memory_order_acquire);
+            }
             readOther();
-            if (otherOpen.load(std::memory_order_acquire)) {
-                otherSeen.store(true, std::memory_order_release);
-                const u64 serial = otherSerial.load(std::memory_order_acquire);
-                // Чужое окно открылось позже своего — кнопки ему.
-                if ((!wasOpen || serial != wasSerial) && serial > ownSerial.load(std::memory_order_acquire))
-                    buttons.store(false, std::memory_order_release);
-                return false;
+            u32 events = 0;
+            bool anyOpen = false, anyWasOpen = false;
+            const u64 mine = ownSerial.load(std::memory_order_acquire);
+            for (int i = 0; i < OtherCount; ++i) {
+                anyWasOpen = anyWasOpen || wasOpen[i];
+                if (others[i].open.load(std::memory_order_acquire)) {
+                    anyOpen = true;
+                    if (open) otherSeen.store(true, std::memory_order_release);
+                    const u64 serial = others[i].serial.load(std::memory_order_acquire);
+                    const bool fresh = !wasOpen[i] || serial != wasSerial[i];
+                    // Чужое окно открылось позже своего — кнопки ему.
+                    if (open && fresh && serial > mine) buttons.store(false, std::memory_order_release);
+                    if (fresh && otherSpec(i).panel) events |= PanelOpened;
+                } else if (wasOpen[i] && otherSpec(i).panel) {
+                    events |= PanelClosed;
+                }
             }
-            if (wasOpen) {
-                buttons.store(true, std::memory_order_release);
-                return true;
-            }
-            return false;
+            if (open && anyWasOpen && !anyOpen) buttons.store(true, std::memory_order_release);
+            return events;
         }
 
         // Выход процесса: своего окна больше нет. Файл — всегда: окно могли спрятать прямо перед выходом (запуск другого
@@ -14037,7 +14115,7 @@ namespace tsl {
             ryzGpuSetLayerRect(rect);
         }
 
-        // Окно за шапку: слой идёт за пальцем.
+        // Окно тащат: слой идёт за пальцем.
         inline void dragTo(s32 edge) {
             dragging.store(true, std::memory_order_release);
             edge = std::clamp(edge, 0, 1280 - WindowWidth);
@@ -14048,9 +14126,90 @@ namespace tsl {
             glassFollow();
         }
 
-        // Отпустили: окно — к ближнему краю, туда же, куда его ставит запуск с right_alignment.
-        inline void drop() {
+        // Запрос загрузчику: строка пути оверлея и строка аргументов.
+        inline bool writeRequest(const char* path, const std::string& ovlPath, const std::string& args) {
+            prepareFlagsDir();
+            FILE* f = std::fopen(path, "w");
+            if (!f) return false;
+            std::fprintf(f, "%s\n%s\n", ovlPath.c_str(), args.c_str());
+            std::fclose(f);
+            return true;
+        }
+
+        inline bool takeRequest(const char* path, std::string& ovlPath, std::string& args) {
+            FILE* f = std::fopen(path, "r");
+            if (!f) return false;
+            char line[768];
+            ovlPath.clear();
+            args.clear();
+            auto chomp = [](std::string& s) {
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            };
+            if (std::fgets(line, sizeof(line), f)) { ovlPath = line; chomp(ovlPath); }
+            if (std::fgets(line, sizeof(line), f)) { args = line; chomp(args); }
+            std::fclose(f);
+            std::remove(path);
+            return !ovlPath.empty();
+        }
+
+        // Аргументы того же оверлея для другого загрузчика: режим, с которым он запущен.
+        inline std::string selfArgs() {
+            std::string args = "--direct";
+            if (!lastOverlayMode.empty()) {
+                args += ' ';
+                args += lastOverlayMode;
+            }
+            return args;
+        }
+
+        // Переехать в меню HOME может любой оверлей, кроме Ryzhand и монитора: они остаются в первом загрузчике.
+        inline bool canDock() {
+        #if IS_LAUNCHER_DIRECTIVE || IS_STATUS_MONITOR_DIRECTIVE
+            return false;
+        #else
+            return !overlayAppletMode && !docked() && !lastOverlayFilename.empty();
+        #endif
+        }
+
+        // Переезд в меню HOME: запрос второму загрузчику и его запуск. Уже запущен — его оверлей сам уступит место.
+        inline bool requestDock() {
+            const std::string path = ult::OVERLAY_PATH + lastOverlayFilename;
+            if (!writeRequest(DockRequestPath, path, selfArgs())) return false;
+            u64 pid = 0;
+            if (R_SUCCEEDED(pmdmntGetProcessId(&pid, DockLoaderId)) && pid != 0) {
+                log("dock: %s, second loader already running (pid %llu)", path.c_str(), static_cast<unsigned long long>(pid));
+                return true;
+            }
+            Result rc = pmshellInitialize();
+            if (R_SUCCEEDED(rc)) {
+                const NcmProgramLocation location = { .program_id = DockLoaderId, .storageID = NcmStorageId_None };
+                rc = pmshellLaunchProgram(0, &location, &pid);
+                pmshellExit();
+            }
+            log("dock: %s, second loader rc=0x%x pid=%llu", path.c_str(), static_cast<unsigned>(rc), static_cast<unsigned long long>(pid));
+            if (R_FAILED(rc)) {
+                std::remove(DockRequestPath);
+                return false;
+            }
+            return true;
+        }
+
+        // Исход переноса: окно встало к краю, переехало в меню HOME или вернулось из него (оверлей закрывается).
+        enum class Drop : u8 { Snapped, Docked, Undocked };
+
+        // Отпустили. Брошенное на открытую панель sys-quick — в меню HOME; оверлей из меню HOME, брошенный влево, — обратно
+        // в первый загрузчик; иначе окно — к ближнему краю, туда же, куда его ставит запуск с right_alignment.
+        inline Drop drop() {
             const bool right = static_cast<s32>(ult::layerEdge) + WindowWidth / 2 >= 640;
+            dragging.store(false, std::memory_order_release);
+            if (docked() && !right) {
+                if (writeRequest(UndockRequestPath, ult::OVERLAY_PATH + lastOverlayFilename, selfArgs())) {
+                    log("move: back from the HOME menu to the first loader");
+                    return Drop::Undocked;
+                }
+            } else if (right && canDock() && panelOpen()) {
+                if (requestDock()) return Drop::Docked;
+            }
             ult::useRightAlignment = right;
             const auto [underscanH, underscanV] = gfx::getUnderscanPixels();
             (void)underscanV;
@@ -14058,10 +14217,30 @@ namespace tsl {
             ult::layerEdge = right ? static_cast<u32>(1280 - WindowWidth) : 0u;
             gfx::Renderer::get().setLayerPos(x, cfg::LayerPosY);
             glassFollow();
-            savedSide.store(right ? 2 : 1, std::memory_order_release);
-            dragging.store(false, std::memory_order_release);
+            if (!docked()) savedSide.store(right ? 2 : 1, std::memory_order_release);
             publish(true);
             log("move: dropped, window to the %s edge", right ? "right" : "left");
+            return Drop::Snapped;
+        }
+
+        // Оверлей в меню HOME (фоновый поток, каждый проход): показаться, когда откроется панель, спрятаться с ней, уступить
+        // место новому запросу. 1 — показать, -1 — спрятать, 2 — выйти, 0 — ничего.
+        inline int dockedFollow(u64 nowNs, bool shown) {
+            if (!docked()) return 0;
+            static bool lastPanel = false;
+            const bool panel = panelOpen();
+            int action = 0;
+            if (panel && !lastPanel) dockedMinimized.store(false, std::memory_order_release);
+            if (panel && !lastPanel && !shown) action = 1;
+            else if (!panel && shown) action = -1;
+            if (panel != lastPanel) log("home menu %s", panel ? "opened" : "closed");
+            lastPanel = panel;
+            static u64 lastRequestNs = 0;
+            if (nowNs - lastRequestNs >= 300'000'000ULL) {
+                lastRequestNs = nowNs;
+                if (ult::isFile(DockRequestPath)) action = 2;
+            }
+            return action;
         }
 
         // Процесс запустился: свои файлы от прошлого запуска (перезагрузка, сбой) — прочь. pid после перезагрузки бывает
@@ -14081,6 +14260,7 @@ namespace tsl {
                 std::remove(HomeHeldPath);
                 return;
             }
+            prepareFlagsDir();
             if (FILE* f = std::fopen(HomeHeldPath, "w")) {
                 std::fprintf(f, "%llu\n", static_cast<unsigned long long>(armGetSystemTick()));
                 std::fclose(f);
@@ -14099,8 +14279,8 @@ namespace tsl {
         }
 
         // HOME при открытом окне оверлея (фоновый поток): короткое нажатие уводит в HOME — окно прячется, когда кнопку
-        // отпустят; долгое открывает быстрые настройки — окно прячется в тот момент, когда откроется панель sys-quick
-        // (нет её — через 1,6 с удержания).
+        // отпустят; долгое открывает меню HOME (sys-quick) — окно остаётся рядом с ним, кнопки — меню. Нет sys-quick —
+        // через 1,6 с удержания окно прячется.
         // Зажата ли кнопка — по своему состоянию HOME (фоновый поток включает его при запуске) или по файлу sys-quick.
         // Событие hid:sys приходит и посреди удержания, поэтому по нему не судим. Ни того ни другого за 150 мс — окно
         // прячется, как раньше, сразу.
@@ -14119,7 +14299,7 @@ namespace tsl {
             homeHoldOwnDown = false;
             homeHoldAppletDown = false;
             readOther();
-            homeHoldPanelSerial = otherOpen.load(std::memory_order_acquire) ? otherSerial.load(std::memory_order_acquire) : 0;
+            homeHoldPanelSerial = panelSerial();
             log("home: pressed, waiting");
             return true;
         }
@@ -14138,19 +14318,21 @@ namespace tsl {
             const int applet = homeHeldByApplet(armGetSystemTick());
             if (applet == 1) homeHoldAppletDown = true;
             const u64 held = nowNs - homeHoldStartNs;
-            const char* why = nullptr;
             readOther();
-            if (otherOpen.load(std::memory_order_acquire) &&
-                otherSerial.load(std::memory_order_acquire) != homeHoldPanelSerial)
-                why = "quick settings opened";
-            else if (homeHoldOwnDown && !ownDown)
+            if (panelOpen() && panelSerial() != homeHoldPanelSerial) {
+                log("home: HOME menu opened after %llu ms, window stays", static_cast<unsigned long long>(held / 1000000ULL));
+                homeHoldStartNs = 0;
+                return false;
+            }
+            const char* why = nullptr;
+            if (homeHoldOwnDown && !ownDown)
                 why = "released (own HOME state)";
             else if (!homeHoldOwnDown && homeHoldAppletDown && applet != 1)
                 why = "released (sys-quick HOME state)";
             else if (!homeHoldOwnDown && !homeHoldAppletDown && held >= HomeStateWaitNs)
                 why = "no HOME state, hidden as before";
             else if (held >= HomeLongFallbackNs)
-                why = "held 1.6 s without quick settings";
+                why = "held 1.6 s without the HOME menu";
             if (!why) return false;
             log("home: hidden after %llu ms: %s", static_cast<unsigned long long>(held / 1000000ULL), why);
             homeHoldStartNs = 0;
@@ -14677,6 +14859,16 @@ namespace tsl {
                     elm::Element::setInputMode(InputMode::Controller);
                 };
 
+                // Окно переехало в меню HOME — здесь снова Ryzhand; вернулось из меню HOME — этот процесс уступает место.
+                auto finishDrop = [&](dock::Drop result) {
+                    if (result == dock::Drop::Docked) {
+                        tsl::setNextOverlay(ult::OVERLAY_PATH + "ovlmenu.ovl");
+                        this->close();
+                    } else if (result == dock::Drop::Undocked) {
+                        this->close();
+                    }
+                };
+
                 // Два пальца в своём окне: перенос сразу (жесты Tesla на двух пальцах и так отменяются).
                 if (canMove && touchCount >= 2 && !dockTwo && dockTouch != 2 && dockTouch != 3) {
                     const s32 x0 = static_cast<s32>(rawTouchState.touches[0].x), x1 = static_cast<s32>(rawTouchState.touches[1].x);
@@ -14698,8 +14890,9 @@ namespace tsl {
                     } else if (touchCount == 0) {
                         dockTwo = false;
                         dockTouch = 0;
-                        dock::drop();
+                        const dock::Drop result = dock::drop();
                         endGesture();
+                        finishDrop(result);
                     }
                     return;   // один палец ещё лежит — окно стоит, ждём второй
                 }
@@ -14755,8 +14948,9 @@ namespace tsl {
                     dockHeader = false;
                     dockArmed = false;
                     if (ended == 3) {
-                        dock::drop();
+                        const dock::Drop result = dock::drop();
                         endGesture();
+                        finishDrop(result);
                         return;
                     }
                     if (ended == 2) return;
@@ -15445,6 +15639,14 @@ namespace tsl {
                 return;
             }
 
+            // Оверлей в меню HOME: B на первой странице сворачивает его до следующего открытия меню, а не закрывает.
+            if (dock::docked() && this->m_guiStack.size() <= count) {
+                dock::dockedMinimized.store(true, std::memory_order_release);
+                dock::log("minimized with B");
+                this->hide();
+                return;
+            }
+
             // If there is exactly one GUI and an active notification, handle that first
             if (this->m_guiStack.size() == 1 && notification && notification->isActive()) {
                 this->close(); 
@@ -15710,15 +15912,57 @@ namespace tsl {
 
                 // Окна на одном экране: своё — в файл, чужое — из файла. Панель sys-quick закрылась, а оверлей открыт —
                 // am вернул ввод игре: забрать его снова, как после HOME.
-                if (dock::service(nowNs) && !overlayAppletMode && shData->overlayOpen.load(std::memory_order_acquire) &&
-                    ult::currentForeground.load(std::memory_order_acquire))
-                    ult::foregroundReassertStartTick.store(nowTick, std::memory_order_release);
+                {
+                    const u32 dockEvents = dock::service(nowNs);
+                    // Панель закрылась — am вернул ввод игре: забрать его снова, как после HOME. Открылась — вернуть ей
+                    // ввод, который оверлей мог отнять при своём открытии.
+                    if (!overlayAppletMode && shData->overlayOpen.load(std::memory_order_acquire) &&
+                        ult::currentForeground.load(std::memory_order_acquire)) {
+                        if (dockEvents & dock::PanelClosed) ult::foregroundReassertStartTick.store(nowTick, std::memory_order_release);
+                        if (dockEvents & dock::PanelOpened) hlp::requestForeground(true, false);
+                    }
+                }
             #if !IS_STATUS_MONITOR_DIRECTIVE
-                if (!overlayAppletMode && dock::homeHoldDue(nowNs, shData->overlayOpen.load(std::memory_order_acquire))) {
+                if (!overlayAppletMode && !dock::docked() &&
+                    dock::homeHoldDue(nowNs, shData->overlayOpen.load(std::memory_order_acquire))) {
                     tsl::Overlay::get()->hide();
                     shData->overlayOpen = false;
                 }
+                // Оверлей в меню HOME показывается и прячется вместе с панелью.
+                if (dock::docked()) {
+                    switch (dock::dockedFollow(nowNs, shData->overlayOpen.load(std::memory_order_acquire))) {
+                        case 1:
+                            ueventSignal(&shData->comboEvent);
+                            mainComboHasTriggered.store(true, std::memory_order_release);
+                            break;
+                        case -1:
+                            tsl::Overlay::get()->hide();
+                            shData->overlayOpen = false;
+                            break;
+                        case 2:
+                            dock::log("another overlay moves into the HOME menu: giving the place up");
+                            tsl::Overlay::get()->close(true);
+                            ueventSignal(&shData->comboEvent);
+                            break;
+                        default:
+                            break;
+                    }
+                }
             #endif
+                // Оверлей вернули из меню HOME — поднять его здесь, в первом загрузчике.
+                if (!overlayAppletMode && !dock::docked()) {
+                    static u64 lastUndockCheckNs = 0;
+                    if (nowNs - lastUndockCheckNs >= 300'000'000ULL) {
+                        lastUndockCheckNs = nowNs;
+                        std::string undockPath, undockArgs;
+                        if (dock::takeRequest(dock::UndockRequestPath, undockPath, undockArgs)) {
+                            dock::log("undock: %s %s", undockPath.c_str(), undockArgs.c_str());
+                            tsl::setNextOverlay(undockPath, undockArgs);
+                            fireLaunch();
+                            return;
+                        }
+                    }
+                }
 
             #if IS_OVERLAY_APPLET_DIRECTIVE
                 {
@@ -15886,7 +16130,7 @@ namespace tsl {
                     {
                         std::lock_guard<std::mutex> jsonLock(notificationJsonMutex);
 
-                        if (!tsl::overlayAppletMode && armTicksToNs(nowTick - lastNotifCheck) >= 300'000'000ULL) {
+                        if (!tsl::overlayAppletMode && !dock::docked() && armTicksToNs(nowTick - lastNotifCheck) >= 300'000'000ULL) {
                             lastNotifCheck = nowTick;
 
                             DIR* dir = opendir(ult::NOTIFICATIONS_PATH.c_str());
@@ -16103,7 +16347,7 @@ namespace tsl {
                     // Swipe detection (uses only local variables, safe outside lock)
                     if (hasTouchNow) {
                         const u64 elapsedTime_ns = armTicksToNs(nowTick - currentTouchTick);
-                        if (!tsl::overlayAppletMode && ult::useSwipeToOpen && elapsedTime_ns <= TOUCH_THRESHOLD_NS) {
+                        if (!tsl::overlayAppletMode && !dock::docked() && ult::useSwipeToOpen && elapsedTime_ns <= TOUCH_THRESHOLD_NS) {
                             if ((lastTouchX != 0 && lastTouchY != 0) && (currentTouch.x != 0 || currentTouch.y != 0)) {
                                 // "swipe_offset" (config.ini) shifts the whole swipe zone
                                 // inward from the screen edge for deadzone calibration:
@@ -16186,7 +16430,7 @@ namespace tsl {
                     }
 
                     // KEY_MINUS: hold 3s to toggle notifications
-                    if (!tsl::overlayAppletMode && ult::useNotificationsHotkey && tsl::cfg::launchCombo  != KEY_MINUS
+                    if (!tsl::overlayAppletMode && !dock::docked() && ult::useNotificationsHotkey && tsl::cfg::launchCombo  != KEY_MINUS
                                                     && tsl::cfg::launchCombo2 != KEY_MINUS) {
                         const bool minusAlone = (shData->keysHeld & KEY_MINUS)
                                              && !(shData->keysHeld & ~KEY_MINUS & ALL_KEYS_MASK);
@@ -16224,7 +16468,7 @@ namespace tsl {
                     }
 
                     // Check main launch combo first (highest priority)
-                    if (!tsl::overlayAppletMode && (((shData->keysHeld & tsl::cfg::launchCombo) == tsl::cfg::launchCombo) && shData->keysDown & tsl::cfg::launchCombo)) {
+                    if (!tsl::overlayAppletMode && !dock::docked() && (((shData->keysHeld & tsl::cfg::launchCombo) == tsl::cfg::launchCombo) && shData->keysDown & tsl::cfg::launchCombo)) {
                     #if IS_LAUNCHER_DIRECTIVE
                         if (ult::updateMenuCombos) {
                             ult::setIniFileValue(ult::RYZHAND_CONFIG_INI_PATH, ult::RYZHAND_PROJECT_NAME, ult::KEY_COMBO_STR , ult::RYZHAND_COMBO_STR);
@@ -16299,7 +16543,7 @@ namespace tsl {
                     }
                 #endif
                     // Check overlay key combos (only when overlay is not open, keys are pressed, and not conflicting with main combos)
-                    else if (!tsl::overlayAppletMode && shData->keysDown != 0 && ult::useLaunchCombos) {
+                    else if (!tsl::overlayAppletMode && !dock::docked() && shData->keysDown != 0 && ult::useLaunchCombos) {
                         if (shData->keysHeld != tsl::cfg::launchCombo) {
                             // Lookup both path and optional mode launch args
                             const auto comboInfo = tsl::hlp::getEntryForKeyCombo(shData->keysHeld);
@@ -16574,7 +16818,7 @@ namespace tsl {
                     }
         #else
                     if (idx == WaiterObject_HomeButton || idx == WaiterObject_PowerButton) { // Changed condition to exclude capture button
-                        if (!tsl::overlayAppletMode && shData->overlayOpen && !disableHiding) { // overlay applet: HOME/power release must not close the quick menu; am sends short HOME as msg 20
+                        if (!tsl::overlayAppletMode && !dock::docked() && shData->overlayOpen && !disableHiding) { // overlay applet: HOME/power release must not close the quick menu; am sends short HOME as msg 20
                             // HOME: окно спрячется по отпусканию или вместе с открытием быстрых настроек (tsl::dock).
                             if (idx != WaiterObject_HomeButton || !dock::homeEvent(armTicksToNs(armGetSystemTick()))) {
                                 tsl::Overlay::get()->hide();

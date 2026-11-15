@@ -664,20 +664,20 @@ namespace hlp {
         // Панель sys-quick открыта (tsl::dock): ввод у неё не отнимаем — касания нужны ей, а игру держит она сама.
         // Возвращаем же всегда: оверлей мог отнять его, когда панель была закрыта, а теперь она открылась (долгий HOME).
         if (updateGlobalFlag) dock::readOther();
-        const bool panelOpen = dock::active() && dock::otherOpen.load(std::memory_order_acquire);
+        const bool panelOpen = dock::active() && dock::panelOpen();
 
         u64 applicationAruid = 0, appletAruid = 0;
 
         for (u64 programId = 0x0100000000001000UL; programId < 0x0100000000001020UL; programId++) {
-            if (enabled && panelOpen && programId == dock::OverlayAppletId) continue;
             // Reset each iteration: pmdmnt leaves the out-param untouched on
             // failure, so a stale aruid from a previous hit would otherwise
             // trigger ~30 redundant hidsys IPC calls per invocation.
             appletAruid = 0;
             pmdmntGetProcessId(&appletAruid, programId);
-
-            if (appletAruid != 0)
-                hidsysEnableAppletToGetInput(!enabled, appletAruid);
+            if (appletAruid == 0) continue;
+            // Открытой панели sys-quick ввод возвращаем всегда: оверлей мог отнять его до её открытия.
+            const bool keepPanel = panelOpen && programId == dock::OverlayAppletId;
+            hidsysEnableAppletToGetInput(keepPanel ? true : !enabled, appletAruid);
         }
 
 
