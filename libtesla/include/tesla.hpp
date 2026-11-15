@@ -1372,6 +1372,11 @@ namespace tsl {
         }
         return value == 1;
     }
+
+    /// Пункт списка, на котором начато текущее касание, несёт что-то для переноса (tsl::dock): ListItem записывает, обработка
+    /// касаний читает. Только главный поток.
+    inline std::string dockDragPayload, dockDragLabel;
+    inline bool dockDragCandidate = false;
     
     // Helpers
     
@@ -9281,6 +9286,14 @@ namespace tsl {
          */
         class ListItem : public Element {
         public:
+            // Перенос пункта пальцем (tsl::dock): подержать палец и тащить — пункт несёт payload (имя файла оверлея) с
+            // подписью label; брошенный в открытое меню HOME, он становится плиткой sys-quick.
+            void setDragPayload(std::string payload, std::string label) {
+                m_dragPayload = std::move(payload);
+                m_dragLabel = std::move(label);
+            }
+            std::string m_dragPayload, m_dragLabel;
+
             u32 width, height;
             u64 m_touchStartTime_ns;
             bool isLocked = false;
@@ -9434,6 +9447,11 @@ namespace tsl {
                         m_flags.m_shortThresholdCrossed = false;
                         m_flags.m_longThresholdCrossed = false;
                         triggerNavigationFeedback();
+                        if (!m_dragPayload.empty()) {
+                            dockDragPayload = m_dragPayload;
+                            dockDragLabel = m_dragLabel;
+                            dockDragCandidate = true;
+                        }
                     }
                 }
                 
@@ -14171,27 +14189,121 @@ namespace tsl {
         #endif
         }
 
-        // Переезд в меню HOME: запрос второму загрузчику и его запуск. Уже запущен — его оверлей сам уступит место.
-        inline bool requestDock() {
-            const std::string path = ult::OVERLAY_PATH + lastOverlayFilename;
-            if (!writeRequest(DockRequestPath, path, selfArgs())) return false;
+        // Открыть оверлей в меню HOME (второй загрузчик): из плитки sys-quick или переносом окна. Запрос — второму загрузчику,
+        // не запущен — запустить; уже держит оверлей — тот сам уступит место. Ждём, что запрос взяли (файл исчезает): не
+        // взяли за 2 с (нет памяти, сбой) — ничего не переезжает, оверлей остаётся, где был.
+        inline bool openInHomeMenu(const std::string& path, const std::string& args) {
+            if (!writeRequest(DockRequestPath, path, args)) return false;
             u64 pid = 0;
             if (R_SUCCEEDED(pmdmntGetProcessId(&pid, DockLoaderId)) && pid != 0) {
-                log("dock: %s, second loader already running (pid %llu)", path.c_str(), static_cast<unsigned long long>(pid));
-                return true;
+                log("home menu: %s, second loader running (pid %llu)", path.c_str(), static_cast<unsigned long long>(pid));
+            } else {
+                Result rc = pmshellInitialize();
+                if (R_SUCCEEDED(rc)) {
+                    const NcmProgramLocation location = { .program_id = DockLoaderId, .storageID = NcmStorageId_None };
+                    rc = pmshellLaunchProgram(0, &location, &pid);
+                    pmshellExit();
+                }
+                log("home menu: %s, second loader rc=0x%x pid=%llu", path.c_str(), static_cast<unsigned>(rc),
+                    static_cast<unsigned long long>(pid));
+                if (R_FAILED(rc)) {
+                    std::remove(DockRequestPath);
+                    return false;
+                }
             }
-            Result rc = pmshellInitialize();
-            if (R_SUCCEEDED(rc)) {
-                const NcmProgramLocation location = { .program_id = DockLoaderId, .storageID = NcmStorageId_None };
-                rc = pmshellLaunchProgram(0, &location, &pid);
-                pmshellExit();
+            for (int i = 0; i < 40; ++i) {
+                svcSleepThread(50'000'000ULL);
+                if (!ult::isFile(DockRequestPath)) return true;
             }
-            log("dock: %s, second loader rc=0x%x pid=%llu", path.c_str(), static_cast<unsigned>(rc), static_cast<unsigned long long>(pid));
-            if (R_FAILED(rc)) {
-                std::remove(DockRequestPath);
-                return false;
+            std::remove(DockRequestPath);
+            log("home menu: the second loader did not take the request (see config/nx-ovlloader-dock/log.txt)");
+            return false;
+        }
+
+        // Переезд окна в меню HOME.
+        inline bool requestDock() {
+            return openInHomeMenu(ult::OVERLAY_PATH + lastOverlayFilename, selfArgs());
+        }
+
+        // ── Пункт как кусочек пазла ──
+        // Подержал палец на пункте с грузом (оверлей в списке Ryzhand) — пункт оторвался и идёт за пальцем; брошенный правее
+        // своего окна, когда открыто меню HOME, становится плиткой sys-quick. sys-quick видит перенос по PIN_DRAG (рисует
+        // плитку под пальцем над своей панелью) и берёт плитку из PIN_REQUEST.
+        inline constexpr const char* PinDragPath    = "sdmc:/config/ryazhahand/flags/PIN_DRAG";
+        inline constexpr const char* PinRequestPath = "sdmc:/config/ryazhahand/flags/PIN_REQUEST";
+        inline bool lifting = false;              // главный поток
+        inline std::string liftPayload, liftLabel;
+        inline s32 liftX = 0, liftY = 0;
+
+        inline void beginLift(const std::string& payload, const std::string& label, s32 x, s32 y) {
+            liftPayload = payload;
+            liftLabel = label.empty() ? payload : label;
+            liftX = x;
+            liftY = y;
+            lifting = true;
+            writeRequest(PinDragPath, liftPayload, liftLabel);
+            triggerRumbleClickFeedback();
+            log("lift: %s", liftPayload.c_str());
+        }
+
+        inline void moveLift(s32 x, s32 y) {
+            liftX = x;
+            liftY = y;
+        }
+
+        // Отпустили пункт. true — стал плиткой в меню HOME.
+        inline bool endLift(s32 x) {
+            lifting = false;
+            std::remove(PinDragPath);
+            readOther();
+            const bool pin = panelOpen() && !insideOwn(x) && x >= 640;
+            if (pin) {
+                writeRequest(PinRequestPath, liftPayload, liftLabel);
+                triggerRumbleDoubleClickFeedback();
+                log("pin: %s -> HOME menu tile", liftPayload.c_str());
+            } else {
+                log("lift: dropped %s (HOME menu %s)", panelOpen() ? "outside the HOME menu" : "without the HOME menu",
+                    panelOpen() ? "open" : "closed");
             }
-            return true;
+            return pin;
+        }
+
+        // Оторванный пункт — плитка под пальцем (пока палец над своим окном).
+        inline void drawLift(gfx::Renderer* r) {
+            if (!lifting) return;
+            constexpr s32 W = 236, H = 64;
+            const s32 x = liftX - static_cast<s32>(ult::layerEdge) - W / 2;
+            const s32 y = liftY - H / 2 - 24;
+            if (x + W < 0 || x > WindowWidth) return;
+            Color shadow = { 0, 0, 0, 6 };
+            r->drawRoundedRect(x + 4, y + 6, W, H, 18, gfx::Renderer::a(shadow));
+            r->drawRoundedRect(x, y, W, H, 18, gfx::Renderer::a(highlightColor1));
+            Color inner = defaultBackgroundColor;
+            inner.a = 0xF;
+            r->drawRoundedRect(x + 3, y + 3, W - 6, H - 6, 15, gfx::Renderer::a(inner));
+            const std::string label = liftLabel.size() > 24 ? liftLabel.substr(0, 23) + "…" : liftLabel;
+            const s32 textW = r->getTextDimensions(label, false, 22).first;
+            r->drawString(label, false, x + (W - textW) / 2, y + H / 2 + 8, 22, gfx::Renderer::a(defaultTextColor));
+        }
+
+        // Апплет: что тащат в меню HOME (PIN_DRAG) и что бросили (PIN_REQUEST).
+        inline bool readPinDrag(std::string& payload, std::string& label) {
+            FILE* f = std::fopen(PinDragPath, "r");
+            if (!f) return false;
+            char line[512];
+            payload.clear();
+            label.clear();
+            auto chomp = [](std::string& s) {
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            };
+            if (std::fgets(line, sizeof(line), f)) { payload = line; chomp(payload); }
+            if (std::fgets(line, sizeof(line), f)) { label = line; chomp(label); }
+            std::fclose(f);
+            return !payload.empty();
+        }
+
+        inline bool takePinRequest(std::string& payload, std::string& label) {
+            return takeRequest(PinRequestPath, payload, label);
         }
 
         // Исход переноса: окно встало к краю, переехало в меню HOME или вернулось из него (оверлей закрывается).
@@ -14290,6 +14402,9 @@ namespace tsl {
         inline u64  homeHoldPanelSerial = 0;
         inline bool homeHoldOwnDown = false;
         inline bool homeHoldAppletDown = false;
+        // Своё состояние HOME (или файл sys-quick) уже показывало нажатие: событие без нажатия — это отпускание.
+        inline bool homeStateWorks = false;
+        inline bool homeAppletWorks = false;
 
         // Событие HOME. false — окно ждать не может (не панель 448x720), прятать сразу.
         inline bool homeEvent(u64 nowNs) {
@@ -14314,10 +14429,23 @@ namespace tsl {
             HidHomeButtonState state{};
             const bool known = hidGetHomeButtonStates(&state, 1) != 0;
             const bool ownDown = known && (state.buttons & 1) != 0;
-            if (ownDown) homeHoldOwnDown = true;
+            if (ownDown) {
+                homeHoldOwnDown = true;
+                homeStateWorks = true;
+            }
             const int applet = homeHeldByApplet(armGetSystemTick());
-            if (applet == 1) homeHoldAppletDown = true;
+            if (applet == 1) {
+                homeHoldAppletDown = true;
+                homeAppletWorks = true;
+            }
             const u64 held = nowNs - homeHoldStartNs;
+            // Событие пришло, а кнопка так и не нажата: это отпускание (после долгого нажатия, когда окно осталось у меню
+            // HOME), — окно не трогаем.
+            if (!homeHoldOwnDown && !homeHoldAppletDown && held >= HomeStateWaitNs && (homeStateWorks || homeAppletWorks)) {
+                log("home: release event, window stays");
+                homeHoldStartNs = 0;
+                return false;
+            }
             readOther();
             if (panelOpen() && panelSerial() != homeHoldPanelSerial) {
                 log("home: HOME menu opened after %llu ms, window stays", static_cast<unsigned long long>(held / 1000000ULL));
@@ -14718,6 +14846,7 @@ namespace tsl {
                 this->animationLoop();
                 this->getCurrentGui()->update();
                 this->getCurrentGui()->draw(&renderer);
+                dock::drawLift(&renderer);
 
             } else {
                 // Prompt-only mode - temporarily remove screenshots
@@ -14829,7 +14958,7 @@ namespace tsl {
                 static u8 dockTouch = 0;   // 0 — касания нет, 1 — своё или мимо, 2 — чужое, 3 — окно переносят
                 static bool dockOwn = false, dockHeader = false, dockStill = false, dockArmed = false, dockTwo = false;
                 static bool dockHadButtons = true;
-                static s32 dockStartX = 0, dockStartY = 0, dockStartEdge = 0;
+                static s32 dockStartX = 0, dockStartY = 0, dockStartEdge = 0, dockLastX = 0;
                 static u64 dockStartNs = 0;
                 const bool canMove = !overlayAppletMode && !ult::windowedLayerPixelPerfect &&
                                      !ult::runningInterpreter.load(std::memory_order_acquire);
@@ -14900,7 +15029,9 @@ namespace tsl {
                 if (touchDetected) {
                     const s32 tx = static_cast<s32>(touchPos.x), ty = static_cast<s32>(touchPos.y);
                     const u64 now = ult::nowNs();
+                    dockLastX = tx;
                     if (dockTouch == 0) {
+                        dockDragCandidate = false;   // пункт с грузом запишет себя, получив это касание
                         dockStartX = tx;
                         dockStartY = ty;
                         dockStartEdge = static_cast<s32>(ult::layerEdge);
@@ -14931,11 +15062,22 @@ namespace tsl {
                             dockArmed = true;
                             triggerRumbleClickFeedback();
                         }
-                        if ((dockHeader || dockArmed) && std::abs(dx) > dock::DragThreshold && std::abs(dx) > std::abs(dy)) {
+                        // Подержанный палец на пункте с грузом (оверлей в списке Ryzhand) отрывает пункт, а не окно; пункт
+                        // тащится в любую сторону.
+                        if (dockArmed && !dockHeader && dockDragCandidate &&
+                            dx * dx + dy * dy > dock::DragThreshold * dock::DragThreshold) {
+                            cancelTouch();
+                            dockTouch = 4;
+                            dock::beginLift(dockDragPayload, dockDragLabel, tx, ty);
+                        } else if ((dockHeader || dockArmed) && std::abs(dx) > dock::DragThreshold && std::abs(dx) > std::abs(dy)) {
                             cancelTouch();
                             dockTouch = 3;
                             dock::log("move: %s, from x=%d", dockHeader ? "header" : "held finger", static_cast<int>(dockStartX));
                         }
+                    }
+                    if (dockTouch == 4) {
+                        dock::moveLift(tx, ty);
+                        return;
                     }
                     if (dockTouch == 3) {
                         dock::dragTo(dockStartEdge + (tx - dockStartX));
@@ -14947,6 +15089,11 @@ namespace tsl {
                     dockTouch = 0;
                     dockHeader = false;
                     dockArmed = false;
+                    if (ended == 4) {
+                        dock::endLift(dockLastX);
+                        endGesture();
+                        return;
+                    }
                     if (ended == 3) {
                         const dock::Drop result = dock::drop();
                         endGesture();
@@ -15639,11 +15786,10 @@ namespace tsl {
                 return;
             }
 
-            // Оверлей в меню HOME: B на первой странице сворачивает его до следующего открытия меню, а не закрывает.
+            // Оверлей в меню HOME: B на первой странице закрывает его — назад к плиткам меню (второй загрузчик выходит).
             if (dock::docked() && this->m_guiStack.size() <= count) {
-                dock::dockedMinimized.store(true, std::memory_order_release);
-                dock::log("minimized with B");
-                this->hide();
+                dock::log("closed with B");
+                this->close();
                 return;
             }
 
