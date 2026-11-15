@@ -13855,6 +13855,31 @@ namespace tsl {
         inline constexpr s32 DragThreshold = 24;
         inline constexpr u64 ReadIntervalNs = 150'000'000ULL;
 
+        inline constexpr const char* HomeHeldPath      = "sdmc:/config/ryazhahand/flags/HOME_HELD.flag";
+        inline constexpr u64 HoldToMoveNs = 450'000'000ULL;   // подержать палец, чтобы взять окно не за шапку
+
+        // Журнал переноса и HOME — при config/sys-quick/debug.flag: оверлей пишет config/ryazhahand/dock.log,
+        // апплет — config/sys-quick/dock.log.
+        inline void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+        inline void log(const char* fmt, ...) {
+            static int enabled = -1;
+            if (enabled < 0) {
+                FILE* flag = std::fopen("sdmc:/config/sys-quick/debug.flag", "r");
+                enabled = flag ? 1 : 0;
+                if (flag) std::fclose(flag);
+            }
+            if (!enabled) return;
+            FILE* f = std::fopen(overlayAppletMode ? "sdmc:/config/sys-quick/dock.log" : "sdmc:/config/ryazhahand/dock.log", "a");
+            if (!f) return;
+            std::fprintf(f, "[%010llu] ", static_cast<unsigned long long>(armTicksToNs(armGetSystemTick()) / 1000000ULL));
+            va_list args;
+            va_start(args, fmt);
+            std::vfprintf(f, fmt, args);
+            va_end(args);
+            std::fputc('\n', f);
+            std::fclose(f);
+        }
+
         inline const char* ownPath()   { return overlayAppletMode ? PanelWindowPath : OverlayWindowPath; }
         inline const char* otherPath() { return overlayAppletMode ? OverlayWindowPath : PanelWindowPath; }
         inline u64 otherProgram()      { return overlayAppletMode ? OverlayLoaderId : OverlayAppletId; }
@@ -14036,31 +14061,66 @@ namespace tsl {
             savedSide.store(right ? 2 : 1, std::memory_order_release);
             dragging.store(false, std::memory_order_release);
             publish(true);
+            log("move: dropped, window to the %s edge", right ? "right" : "left");
+        }
+
+        // Процесс запустился: свои файлы от прошлого запуска (перезагрузка, сбой) — прочь. pid после перезагрузки бывает
+        // тем же, и проверка по нему такой файл не отсеет.
+        inline void startup() {
+            std::remove(ownPath());
+            if (overlayAppletMode) std::remove(HomeHeldPath);
+        }
+
+        // Апплет: HOME зажат — файл с тиком нажатия, отпущен — файла нет. Для оверлея, которому своё состояние кнопки
+        // HOME не приходит.
+        inline void publishHomeHeld(bool held) {
+            static bool last = false;
+            if (held == last) return;
+            last = held;
+            if (!held) {
+                std::remove(HomeHeldPath);
+                return;
+            }
+            if (FILE* f = std::fopen(HomeHeldPath, "w")) {
+                std::fprintf(f, "%llu\n", static_cast<unsigned long long>(armGetSystemTick()));
+                std::fclose(f);
+            }
+        }
+
+        // Оверлей: 1 — апплет видит HOME зажатым, 0 — отпущенным, -1 — файл странный или старше 5 с (остался от сбоя).
+        inline int homeHeldByApplet(u64 nowTick) {
+            FILE* f = std::fopen(HomeHeldPath, "r");
+            if (!f) return 0;
+            unsigned long long tick = 0;
+            const bool ok = std::fscanf(f, "%llu", &tick) == 1;
+            std::fclose(f);
+            if (!ok || tick > nowTick || armTicksToNs(nowTick - tick) > 5'000'000'000ULL) return -1;
+            return 1;
         }
 
         // HOME при открытом окне оверлея (фоновый поток): короткое нажатие уводит в HOME — окно прячется, когда кнопку
         // отпустят; долгое открывает быстрые настройки — окно прячется в тот момент, когда откроется панель sys-quick
-        // (нет её — через 1,6 с удержания). Раньше окно пряталось на самом нажатии, задолго до панели.
-        // Нажатие и отпускание видны по состоянию кнопки HOME (его включает overlayDisp), а нет его — по событию
-        // hid:sys, которое приходит и на нажатие, и на отпускание.
+        // (нет её — через 1,6 с удержания).
+        // Зажата ли кнопка — по своему состоянию HOME (фоновый поток включает его при запуске) или по файлу sys-quick.
+        // Событие hid:sys приходит и посреди удержания, поэтому по нему не судим. Ни того ни другого за 150 мс — окно
+        // прячется, как раньше, сразу.
         inline constexpr u64 HomeLongFallbackNs = 1'600'000'000ULL;
+        inline constexpr u64 HomeStateWaitNs    = 150'000'000ULL;
         inline u64  homeHoldStartNs = 0;
         inline u64  homeHoldPanelSerial = 0;
-        inline bool homeHoldSawDown = false;
-        inline bool homeHoldReleaseEvent = false;
+        inline bool homeHoldOwnDown = false;
+        inline bool homeHoldAppletDown = false;
 
-        // Событие HOME. false — окно ждать не может (не панель 448x720), прятать сразу, как раньше.
+        // Событие HOME. false — окно ждать не может (не панель 448x720), прятать сразу.
         inline bool homeEvent(u64 nowNs) {
             if (!active()) return false;
-            if (homeHoldStartNs != 0) {
-                homeHoldReleaseEvent = true;
-                return true;
-            }
+            if (homeHoldStartNs != 0) return true;   // событие посреди того же нажатия
             homeHoldStartNs = nowNs;
-            homeHoldSawDown = false;
-            homeHoldReleaseEvent = false;
+            homeHoldOwnDown = false;
+            homeHoldAppletDown = false;
             readOther();
             homeHoldPanelSerial = otherOpen.load(std::memory_order_acquire) ? otherSerial.load(std::memory_order_acquire) : 0;
+            log("home: pressed, waiting");
             return true;
         }
 
@@ -14073,15 +14133,26 @@ namespace tsl {
             }
             HidHomeButtonState state{};
             const bool known = hidGetHomeButtonStates(&state, 1) != 0;
-            const bool down = known && (state.buttons & 1) != 0;
-            if (down) homeHoldSawDown = true;
+            const bool ownDown = known && (state.buttons & 1) != 0;
+            if (ownDown) homeHoldOwnDown = true;
+            const int applet = homeHeldByApplet(armGetSystemTick());
+            if (applet == 1) homeHoldAppletDown = true;
             const u64 held = nowNs - homeHoldStartNs;
-            // Нажатие видно в состоянии кнопки — отпускание по нему же; не видно (состояние не обновляют) — по событию.
-            const bool released = (known && homeHoldSawDown) ? !down : homeHoldReleaseEvent;
+            const char* why = nullptr;
             readOther();
-            const bool panelOpened = otherOpen.load(std::memory_order_acquire) &&
-                                     otherSerial.load(std::memory_order_acquire) != homeHoldPanelSerial;
-            if (!panelOpened && !released && held < HomeLongFallbackNs) return false;
+            if (otherOpen.load(std::memory_order_acquire) &&
+                otherSerial.load(std::memory_order_acquire) != homeHoldPanelSerial)
+                why = "quick settings opened";
+            else if (homeHoldOwnDown && !ownDown)
+                why = "released (own HOME state)";
+            else if (!homeHoldOwnDown && homeHoldAppletDown && applet != 1)
+                why = "released (sys-quick HOME state)";
+            else if (!homeHoldOwnDown && !homeHoldAppletDown && held >= HomeStateWaitNs)
+                why = "no HOME state, hidden as before";
+            else if (held >= HomeLongFallbackNs)
+                why = "held 1.6 s without quick settings";
+            if (!why) return false;
+            log("home: hidden after %llu ms: %s", static_cast<unsigned long long>(held / 1000000ULL), why);
             homeHoldStartNs = 0;
             return true;
         }
@@ -14569,19 +14640,80 @@ namespace tsl {
                 return;
             }
 
-            // Окна на одном экране (tsl::dock): касание чужого окна — его, кнопки — у окна, которого коснулись последним;
-            // окно оверлея тащится за шапку.
+            // Окна на одном экране (tsl::dock): касание чужого окна — его, кнопки — у окна, которого коснулись последним.
+            // Окно оверлея переносится пальцем: за шапку — сразу, из любого места — подержав палец полсекунды (отклик
+            // вибрацией), двумя пальцами — где угодно.
             if (dock::active()) {
-                static u8 dockTouch = 0;   // 0 — касания нет, 1 — своё или мимо, 2 — чужое, 3 — окно тащат
-                static bool dockHeader = false;
+                static u8 dockTouch = 0;   // 0 — касания нет, 1 — своё или мимо, 2 — чужое, 3 — окно переносят
+                static bool dockOwn = false, dockHeader = false, dockStill = false, dockArmed = false, dockTwo = false;
                 static bool dockHadButtons = true;
                 static s32 dockStartX = 0, dockStartY = 0, dockStartEdge = 0;
+                static u64 dockStartNs = 0;
+                const bool canMove = !overlayAppletMode && !ult::windowedLayerPixelPerfect &&
+                                     !ult::runningInterpreter.load(std::memory_order_acquire);
+                // Начатое касание элементы отпускают вне окна — нажатия, в том числе долгого, не будет.
+                auto cancelTouch = [&] {
+                    if (oldTouchDetected) {
+                        if (auto* top = currentGui->getTopElement())
+                            top->onTouch(elm::TouchEvent::Release, -1000, -1000, -1000, -1000,
+                                         initialTouchPos.x, initialTouchPos.y);
+                    }
+                    lastSimulatedTouch.fill(false);
+                    ult::touchingBack.store(false, std::memory_order_release);
+                    ult::touchingSelect.store(false, std::memory_order_release);
+                    ult::touchingNextPage.store(false, std::memory_order_release);
+                    ult::touchingMenu.store(false, std::memory_order_release);
+                };
+                // Кадры переноса до жестов не доходили: касание закончено без нажатий.
+                auto endGesture = [&] {
+                    lastSimulatedTouch.fill(false);
+                    oldTouchDetected = false;
+                    oldTouchPos = { 0 };
+                    initialTouchPos = { 0 };
+                    touchEvent = elm::TouchEvent::None;
+                    oldTouchEvent = elm::TouchEvent::None;
+                    ult::stillTouching.store(false, std::memory_order_release);
+                    ult::interruptedTouch.store(false, std::memory_order_release);
+                    elm::Element::setInputMode(InputMode::Controller);
+                };
+
+                // Два пальца в своём окне: перенос сразу (жесты Tesla на двух пальцах и так отменяются).
+                if (canMove && touchCount >= 2 && !dockTwo && dockTouch != 2 && dockTouch != 3) {
+                    const s32 x0 = static_cast<s32>(rawTouchState.touches[0].x), x1 = static_cast<s32>(rawTouchState.touches[1].x);
+                    if (dock::insideOwn(x0) && dock::insideOwn(x1)) {
+                        cancelTouch();
+                        dockTwo = true;
+                        dockTouch = 3;
+                        dockStartX = (x0 + x1) / 2;
+                        dockStartEdge = static_cast<s32>(ult::layerEdge);
+                        dock::buttons.store(true, std::memory_order_release);
+                        triggerRumbleClickFeedback();
+                        dock::log("move: two fingers at x=%d", static_cast<int>(dockStartX));
+                    }
+                }
+                if (dockTwo) {
+                    if (touchCount >= 2) {
+                        const s32 ax = (static_cast<s32>(rawTouchState.touches[0].x) + static_cast<s32>(rawTouchState.touches[1].x)) / 2;
+                        dock::dragTo(dockStartEdge + (ax - dockStartX));
+                    } else if (touchCount == 0) {
+                        dockTwo = false;
+                        dockTouch = 0;
+                        dock::drop();
+                        endGesture();
+                    }
+                    return;   // один палец ещё лежит — окно стоит, ждём второй
+                }
+
                 if (touchDetected) {
                     const s32 tx = static_cast<s32>(touchPos.x), ty = static_cast<s32>(touchPos.y);
+                    const u64 now = ult::nowNs();
                     if (dockTouch == 0) {
                         dockStartX = tx;
                         dockStartY = ty;
                         dockStartEdge = static_cast<s32>(ult::layerEdge);
+                        dockStartNs = now;
+                        dockStill = true;
+                        dockArmed = false;
                         const bool own = dock::insideOwn(tx);
                         // Окна у одного края: верхний — оверлей.
                         const bool other = dock::insideOther(tx) && (overlayAppletMode || !own);
@@ -14593,25 +14725,23 @@ namespace tsl {
                             if (other) dock::buttons.store(false, std::memory_order_release);
                         } else {
                             dockTouch = 1;
+                            dockOwn = own;
                             if (own) dock::buttons.store(true, std::memory_order_release);
-                            dockHeader = own && !overlayAppletMode && !ult::windowedLayerPixelPerfect &&
-                                         ty <= dock::HeaderHeight && !ult::runningInterpreter.load(std::memory_order_acquire);
+                            dockHeader = own && ty < static_cast<s32>(ult::activeHeaderHeight);
                         }
-                    } else if (dockTouch == 1 && dockHeader) {
+                    } else if (dockTouch == 1 && dockOwn && canMove) {
                         const s32 dx = tx - dockStartX, dy = ty - dockStartY;
-                        if (std::abs(dx) > dock::DragThreshold && std::abs(dx) > std::abs(dy)) {
-                            // Окно взяли за шапку: начатое касание элементы отпускают, нажатия шапки не будет.
-                            if (oldTouchDetected) {
-                                if (auto* top = currentGui->getTopElement())
-                                    top->onTouch(elm::TouchEvent::Release, oldTouchPos.x, oldTouchPos.y,
-                                                 oldTouchPos.x, oldTouchPos.y, initialTouchPos.x, initialTouchPos.y);
-                            }
-                            lastSimulatedTouch.fill(false);
-                            ult::touchingBack.store(false, std::memory_order_release);
-                            ult::touchingSelect.store(false, std::memory_order_release);
-                            ult::touchingNextPage.store(false, std::memory_order_release);
-                            ult::touchingMenu.store(false, std::memory_order_release);
+                        const u64 held = now - dockStartNs;
+                        // Палец сдвинулся раньше, чем окно взято, — это прокрутка или ползунок, не перенос.
+                        if (dockStill && !dockArmed && dx * dx + dy * dy > 100) dockStill = false;
+                        if (dockStill && !dockArmed && held >= dock::HoldToMoveNs) {
+                            dockArmed = true;
+                            triggerRumbleClickFeedback();
+                        }
+                        if ((dockHeader || dockArmed) && std::abs(dx) > dock::DragThreshold && std::abs(dx) > std::abs(dy)) {
+                            cancelTouch();
                             dockTouch = 3;
+                            dock::log("move: %s, from x=%d", dockHeader ? "header" : "held finger", static_cast<int>(dockStartX));
                         }
                     }
                     if (dockTouch == 3) {
@@ -14623,18 +14753,10 @@ namespace tsl {
                     const u8 ended = dockTouch;
                     dockTouch = 0;
                     dockHeader = false;
+                    dockArmed = false;
                     if (ended == 3) {
                         dock::drop();
-                        // Кадры перетаскивания до жестов не доходили: касание закончено без нажатий.
-                        lastSimulatedTouch.fill(false);
-                        oldTouchDetected = false;
-                        oldTouchPos = { 0 };
-                        initialTouchPos = { 0 };
-                        touchEvent = elm::TouchEvent::None;
-                        oldTouchEvent = elm::TouchEvent::None;
-                        ult::stillTouching.store(false, std::memory_order_release);
-                        ult::interruptedTouch.store(false, std::memory_order_release);
-                        elm::Element::setInputMode(InputMode::Controller);
+                        endGesture();
                         return;
                     }
                     if (ended == 2) return;
@@ -15508,6 +15630,11 @@ namespace tsl {
             
             // Touch screen init
             hidInitializeTouchScreen();
+
+            // Окна на одном экране: свои файлы от прошлого запуска — прочь; оверлею — своё состояние кнопки HOME (по нему
+            // окно ждёт исхода нажатия HOME), апплет его включает сам.
+            dock::startup();
+            if (!overlayAppletMode) dock::log("home state: activate rc=0x%x", static_cast<unsigned>(hidsysActivateHomeButton()));
             
             // Clear any stale input from both controllers
             padUpdate(&pad_p1);
@@ -16511,6 +16638,8 @@ namespace tsl {
                                 hidsysActivateHomeButton();
                                 hidsysActivateCaptureButton();
                                 overlayAppletLog("hid reinit", 0);
+                            #else
+                                hidsysActivateHomeButton();
                             #endif
                                 padInitialize(&pad_p1, HidNpadIdType_No1);
                                 padInitialize(&pad_handheld, HidNpadIdType_Handheld);
