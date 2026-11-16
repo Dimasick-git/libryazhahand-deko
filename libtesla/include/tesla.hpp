@@ -13999,6 +13999,10 @@ namespace tsl {
 
         inline bool hasButtons() { return buttons.load(std::memory_order_acquire); }
 
+        inline bool dockedWindowOpen();
+        inline bool anyOtherOpen();
+        inline void readOther();
+
         // Главный поток: окно показали, сдвинули или спрятали.
         inline void publish(bool open) {
             if (!active()) return;
@@ -14007,6 +14011,11 @@ namespace tsl {
                 ownSerial.store(armGetSystemTick(), std::memory_order_release);
                 buttons.store(true, std::memory_order_release);
                 otherSeen.store(false, std::memory_order_release);
+                // Меню HOME открылось, а правую сторону занимает оверлей: меню прозрачно, кнопки остаются у оверлеев.
+                if (overlayAppletMode) {
+                    readOther();
+                    if (dockedWindowOpen()) buttons.store(false, std::memory_order_release);
+                }
             }
             ownOpen.store(open, std::memory_order_release);
             ownVersion.fetch_add(1, std::memory_order_acq_rel);
@@ -14104,8 +14113,9 @@ namespace tsl {
                     if (open) otherSeen.store(true, std::memory_order_release);
                     const u64 serial = others[i].serial.load(std::memory_order_acquire);
                     const bool fresh = !wasOpen[i] || serial != wasSerial[i];
-                    // Чужое окно открылось позже своего — кнопки ему.
-                    if (open && fresh && serial > mine) buttons.store(false, std::memory_order_release);
+                    // Чужое окно открылось позже своего — кнопки ему. Кроме меню HOME под правым оверлеем: оно прозрачно.
+                    const bool cededPanel = otherSpec(i).panel && (docked() || dockedWindowOpen());
+                    if (open && fresh && serial > mine && !cededPanel) buttons.store(false, std::memory_order_release);
                     if (fresh && otherSpec(i).panel) events |= PanelOpened;
                 } else if (wasOpen[i] && otherSpec(i).panel) {
                     events |= PanelClosed;
@@ -14407,7 +14417,8 @@ namespace tsl {
                     log("move: back from the HOME menu to the first loader");
                     return Drop::Undocked;
                 }
-            } else if (right && canDock() && panelOpen()) {
+            } else if (right && canDock()) {
+                // Правая сторона — место второго оверлея: окно переезжает во второй загрузчик, здесь снова Ryzhand.
                 if (requestDock()) return Drop::Docked;
             }
             ult::useRightAlignment = right;
@@ -14423,26 +14434,36 @@ namespace tsl {
             return Drop::Snapped;
         }
 
-        // Оверлей в меню HOME (фоновый поток, каждый проход): показаться, когда откроется панель, спрятаться с ней, уступить
-        // место новому запросу. 1 — показать, -1 — спрятать, 2 — выйти, 0 — ничего.
-        inline int dockedFollow(u64 nowNs, bool shown) {
+        // Правый оверлей (второй загрузчик, фоновый поток): другой оверлей на его место (DOCK_REQUEST) или закрыть его
+        // (DOCK_CLOSE) — выйти. 2 — выйти, 0 — ничего. Меню HOME он больше не ждёт: стоит, пока его не закроют.
+        inline int dockedFollow(u64 nowNs, bool) {
             if (!docked()) return 0;
-            static bool lastPanel = false;
-            const bool panel = panelOpen();
-            int action = 0;
-            if (panel && !lastPanel) dockedMinimized.store(false, std::memory_order_release);
-            if (panel && !lastPanel && !shown) action = 1;
-            // Меню HOME закрылось — оверлей выходит, а не прячется: спрятанный он держал бы свои службы и память, и тот же
-            // оверлей слева (или снова из плитки) висел бы на них. Плитка откроет его заново.
-            else if (!panel && (shown || lastPanel)) action = 2;
-            if (panel != lastPanel) log("home menu %s", panel ? "opened" : "closed");
-            lastPanel = panel;
             static u64 lastRequestNs = 0;
-            if (nowNs - lastRequestNs >= 300'000'000ULL) {
-                lastRequestNs = nowNs;
-                if (ult::isFile(DockRequestPath) || ult::isFile(DockClosePath)) action = 2;
-            }
-            return action;
+            if (nowNs - lastRequestNs < 300'000'000ULL) return 0;
+            lastRequestNs = nowNs;
+            return (ult::isFile(DockRequestPath) || ult::isFile(DockClosePath)) ? 2 : 0;
+        }
+
+        // Открыто ли правое окно (для левого оверлея и апплета; правому — false).
+        inline bool dockedWindowOpen() {
+            for (int i = 0; i < OtherCount; ++i)
+                if (otherSpec(i).program == DockLoaderId && others[i].open.load(std::memory_order_acquire)) return true;
+            return false;
+        }
+
+        inline bool anyOtherOpen() {
+            for (int i = 0; i < OtherCount; ++i)
+                if (others[i].open.load(std::memory_order_acquire)) return true;
+            return false;
+        }
+
+        // Окно без кнопок, когда рядом есть другое, — притемнено: видно, где сейчас кнопки. Меню HOME, уступившее место
+        // правому оверлею, прозрачно — его не трогаем.
+        inline void drawFocusVeil(gfx::Renderer* r) {
+            if (!active() || hasButtons() || !anyOtherOpen()) return;
+            if (overlayAppletMode && dockedWindowOpen()) return;
+            Color veil = { 0, 0, 0, 5 };
+            r->drawRect(0, 0, cfg::FramebufferWidth, cfg::FramebufferHeight, gfx::Renderer::a(veil));
         }
 
         // Процесс запустился: свои файлы от прошлого запуска (перезагрузка, сбой) — прочь. pid после перезагрузки бывает
@@ -14680,6 +14701,12 @@ namespace tsl {
          *
          */
         void hide(bool useNoFade = false) {
+            // Правый оверлей (второй загрузчик) не прячется, а закрывается: спрятанный держал бы свои службы и память.
+            if (dock::docked()) {
+                dock::log("closing instead of hiding");
+                this->m_shouldClose = true;
+                return;
+            }
 
 
             if (useNoFade) {
@@ -14936,6 +14963,7 @@ namespace tsl {
                 this->animationLoop();
                 this->getCurrentGui()->update();
                 this->getCurrentGui()->draw(&renderer);
+                dock::drawFocusVeil(&renderer);
                 dock::drawLift(&renderer);
 
             } else {
@@ -15134,9 +15162,7 @@ namespace tsl {
                         // Свайп от левого края открывает оверлей — панель sys-quick от него не прячется.
                         const bool swipe = overlayAppletMode && !own && ult::useSwipeToOpen &&
                                            tx <= 32 + static_cast<s32>(ult::swipeOffset);
-                        // Оверлей в меню HOME мимо своего окна не прячется: касание по игре закроет меню HOME, он выйдет с ним.
-                        const bool dockedAside = dock::docked() && !own;
-                        if (other || swipe || dockedAside) {
+                        if (other || swipe) {
                             dockTouch = 2;
                             if (other) dock::buttons.store(false, std::memory_order_release);
                         } else {
@@ -15193,6 +15219,19 @@ namespace tsl {
                         return;
                     }
                     if (ended == 2) return;
+                }
+                // ZL+ZR вместе — кнопки другому окну: оба окна видят нажатие и меняются сами. Меню HOME, уступившее место
+                // правому оверлею, кнопки не берёт.
+                {
+                    constexpr u64 Swap = KEY_ZL | KEY_ZR;
+                    if ((keysDown & Swap) && (keysHeld & Swap) == Swap && !(keysHeld & ~Swap & ALL_KEYS_MASK) &&
+                        dock::anyOtherOpen()) {
+                        const bool ceded = overlayAppletMode && dock::dockedWindowOpen();
+                        dock::buttons.store(ceded ? false : !dock::hasButtons(), std::memory_order_release);
+                        if (dock::hasButtons()) triggerRumbleClickFeedback();
+                        dock::log("ZL+ZR: buttons %s", dock::hasButtons() ? "here" : "to the other window");
+                        return;
+                    }
                 }
                 // Кнопки у чужого окна: своё их не видит и не подсвечивает выбранный пункт.
                 const bool haveButtons = dock::hasButtons();
@@ -16161,7 +16200,7 @@ namespace tsl {
                     }
                 }
             #if !IS_STATUS_MONITOR_DIRECTIVE
-                if (!overlayAppletMode && !dock::docked() &&
+                if (!overlayAppletMode &&
                     dock::homeHoldDue(nowNs, shData->overlayOpen.load(std::memory_order_acquire))) {
                     tsl::Overlay::get()->hide();
                     shData->overlayOpen = false;
@@ -16178,7 +16217,7 @@ namespace tsl {
                             shData->overlayOpen = false;
                             break;
                         case 2:
-                            dock::log("another overlay moves into the HOME menu: giving the place up");
+                            dock::log("closing: another overlay takes the right side, or closed from the left");
                             tsl::Overlay::get()->close(true);
                             ueventSignal(&shData->comboEvent);
                             break;
@@ -17056,7 +17095,7 @@ namespace tsl {
                     }
         #else
                     if (idx == WaiterObject_HomeButton || idx == WaiterObject_PowerButton) { // Changed condition to exclude capture button
-                        if (!tsl::overlayAppletMode && !dock::docked() && shData->overlayOpen && !disableHiding) { // overlay applet: HOME/power release must not close the quick menu; am sends short HOME as msg 20
+                        if (!tsl::overlayAppletMode && shData->overlayOpen && !disableHiding) { // overlay applet: HOME/power release must not close the quick menu; am sends short HOME as msg 20
                             // HOME: окно спрячется по отпусканию или вместе с открытием быстрых настроек (tsl::dock).
                             if (idx != WaiterObject_HomeButton || !dock::homeEvent(armTicksToNs(armGetSystemTick()))) {
                                 tsl::Overlay::get()->hide();
