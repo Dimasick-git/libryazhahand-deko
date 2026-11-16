@@ -5308,6 +5308,15 @@ namespace tsl {
             }
 
             /**
+             * @brief Слой на экране или нет (стопка Default). У дисплея три аппаратных окна — игра и два слоя поверх; слой,
+             * убранный из стопки, окна не занимает (tsl::dock: панель sys-quick уступает своё правому оверлею).
+             */
+            inline Result setLayerOnScreen(bool onScreen) {
+                return onScreen ? tsl::hlp::viAddToLayerStack(&this->m_layer, ViLayerStack_Default)
+                                : tsl::hlp::viRemoveFromLayerStack(&this->m_layer, ViLayerStack_Default);
+            }
+
+            /**
              * @brief Get the current framebuffer address
              *
              * @return Framebuffer address
@@ -14003,11 +14012,18 @@ namespace tsl {
         inline bool anyOtherOpen();
         inline void readOther();
 
+        // Кадры после показа (главный поток): первый и тридцатый — в журнал. Слою, которому не досталось окно дисплея,
+        // буферы не возвращаются, и отрисовка стоит — видно по журналу.
+        inline u64 shownAtTick = 0;
+        inline u32 framesSinceShow = 0;
+
         // Главный поток: окно показали, сдвинули или спрятали.
         inline void publish(bool open) {
             if (!active()) return;
             ownX.store(static_cast<s32>(ult::layerEdge), std::memory_order_release);
             if (open && !ownOpen.load(std::memory_order_acquire)) {
+                shownAtTick = armGetSystemTick();
+                framesSinceShow = 0;
                 ownSerial.store(armGetSystemTick(), std::memory_order_release);
                 buttons.store(true, std::memory_order_release);
                 otherSeen.store(false, std::memory_order_release);
@@ -14019,6 +14035,14 @@ namespace tsl {
             }
             ownOpen.store(open, std::memory_order_release);
             ownVersion.fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        inline void frameDone() {
+            if (!active() || !ownOpen.load(std::memory_order_acquire)) return;
+            const u32 n = ++framesSinceShow;
+            if (n == 1 || n == 30)
+                log("frame %u after show: %llu ms", static_cast<unsigned>(n),
+                    static_cast<unsigned long long>(armTicksToNs(armGetSystemTick() - shownAtTick) / 1000000ULL));
         }
 
         inline void prepareFlagsDir() {
@@ -14507,17 +14531,6 @@ namespace tsl {
                     return 1;
                 }
             }
-            // Кнопка питания: консоль уходит в сон — выйти заранее. Второй загрузчик держит ~6 МБ системного пула, а сну
-            // их нужно столько же свободными (иначе падает omm).
-            HidSleepButtonState sleepState{};
-            if (hidGetSleepButtonStates(&sleepState, 1) != 0 && (sleepState.buttons & 1)) {
-                static bool logged = false;
-                if (!logged) {
-                    logged = true;
-                    log("power button: closing before sleep");
-                }
-                return 2;
-            }
             static u64 lastRequestNs = 0;
             if (nowNs - lastRequestNs < 300'000'000ULL) return 0;
             lastRequestNs = nowNs;
@@ -14550,15 +14563,6 @@ namespace tsl {
             ownOpen.store(false, std::memory_order_release);
             ownVersion.fetch_add(1, std::memory_order_acq_rel);
             std::remove(ownPath());
-        }
-
-        // Окно без кнопок, когда рядом есть другое, — притемнено: видно, где сейчас кнопки. Меню HOME, уступившее место
-        // правому оверлею, прозрачно — его не трогаем.
-        inline void drawFocusVeil(gfx::Renderer* r) {
-            if (!active() || hasButtons() || !anyOtherOpen()) return;
-            if (overlayAppletMode && dockedWindowOpen()) return;
-            Color veil = { 0, 0, 0, 5 };
-            r->drawRect(0, 0, cfg::FramebufferWidth, cfg::FramebufferHeight, gfx::Renderer::a(veil));
         }
 
         // Процесс запустился: свои файлы от прошлого запуска (перезагрузка, сбой) — прочь. pid после перезагрузки бывает
@@ -14611,6 +14615,8 @@ namespace tsl {
         // Своё состояние HOME (или файл sys-quick) уже показывало нажатие: событие без нажатия — это отпускание.
         inline bool homeStateWorks = false;
         inline bool homeAppletWorks = false;
+        // Своё состояние HOME читалось (были отсчёты) в этом ожидании.
+        inline bool homeHoldKnown = false;
 
         // Событие HOME. false — окно ждать не может (не панель 448x720), прятать сразу.
         inline bool homeEvent(u64 nowNs) {
@@ -14619,6 +14625,7 @@ namespace tsl {
             homeHoldStartNs = nowNs;
             homeHoldOwnDown = false;
             homeHoldAppletDown = false;
+            homeHoldKnown = false;
             readOther();
             homeHoldPanelSerial = panelSerial();
             log("home: pressed, waiting");
@@ -14635,6 +14642,7 @@ namespace tsl {
             HidHomeButtonState state{};
             const bool known = hidGetHomeButtonStates(&state, 1) != 0;
             const bool ownDown = known && (state.buttons & 1) != 0;
+            if (known) homeHoldKnown = true;
             if (ownDown) {
                 homeHoldOwnDown = true;
                 homeStateWorks = true;
@@ -14646,9 +14654,11 @@ namespace tsl {
             }
             const u64 held = nowNs - homeHoldStartNs;
             // Событие пришло, а кнопка так и не нажата: это отпускание (после долгого нажатия, когда окно осталось у меню
-            // HOME), — окно не трогаем.
-            if (!homeHoldOwnDown && !homeHoldAppletDown && held >= HomeStateWaitNs && (homeStateWorks || homeAppletWorks)) {
-                log("home: release event, window stays");
+            // HOME) или чужой запуск — каждый оверлей при старте включает своё состояние HOME, и hid будит событие HOME у
+            // всех. Своё состояние читается — ему и верим: окно не трогаем.
+            if (!homeHoldOwnDown && !homeHoldAppletDown && held >= HomeStateWaitNs &&
+                (homeStateWorks || homeAppletWorks || homeHoldKnown)) {
+                log("home: event without a press (a release or another overlay starting), window stays");
                 homeHoldStartNs = 0;
                 return false;
             }
@@ -15058,7 +15068,6 @@ namespace tsl {
                 this->animationLoop();
                 this->getCurrentGui()->update();
                 this->getCurrentGui()->draw(&renderer);
-                dock::drawFocusVeil(&renderer);
                 dock::drawLift(&renderer);
 
             } else {
@@ -15107,6 +15116,7 @@ namespace tsl {
             }
         
             renderer.endFrame();
+            dock::frameDone();
         }
         
         // Calculate transition using ease-in-out curve instead of linear
@@ -15259,11 +15269,13 @@ namespace tsl {
                                            tx <= 32 + static_cast<s32>(ult::swipeOffset);
                         if (other || swipe) {
                             dockTouch = 2;
-                            if (other) dock::buttons.store(false, std::memory_order_release);
+                            if (other && dock::buttons.exchange(false, std::memory_order_acq_rel))
+                                dock::log("buttons: touched another window");
                         } else {
                             dockTouch = 1;
                             dockOwn = own;
-                            if (own) dock::buttons.store(true, std::memory_order_release);
+                            if (own && !dock::buttons.exchange(true, std::memory_order_acq_rel))
+                                dock::log("buttons: touched this window");
                             dockHeader = own && ty < static_cast<s32>(ult::activeHeaderHeight);
                         }
                     } else if (dockTouch == 1 && dockOwn && canMove) {
@@ -16209,8 +16221,6 @@ namespace tsl {
             // окно ждёт исхода нажатия HOME), апплет его включает сам.
             dock::startup();
             if (!overlayAppletMode) dock::log("home state: activate rc=0x%x", static_cast<unsigned>(hidsysActivateHomeButton()));
-            // Правому оверлею — и состояние кнопки питания: перед сном он выходит (dock::dockedFollow).
-            if (dock::docked()) dock::log("sleep state: activate rc=0x%x", static_cast<unsigned>(hidsysActivateSleepButton()));
             
             // Clear any stale input from both controllers
             padUpdate(&pad_p1);
