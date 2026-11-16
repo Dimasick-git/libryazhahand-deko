@@ -13941,11 +13941,13 @@ namespace tsl {
             return i == 0 ? OtherSpec{ PanelWindowPath, OverlayAppletId, true } : OtherSpec{ DockedWindowPath, DockLoaderId, false };
         }
 
-        // Пишет фоновый поток, читают главный и requestForeground: левый край в координатах касаний 1280x720, тик показа.
+        // Пишет фоновый поток, читают главный и requestForeground: левый край в координатах касаний 1280x720, тик показа,
+        // кнопки у него (пятое поле файла; у старого sys-quick его нет — тогда «нет»).
         struct OtherState {
             std::atomic<bool> open{false};
             std::atomic<s32>  x{0};
             std::atomic<u64>  serial{0};
+            std::atomic<bool> buttons{false};
         };
         inline OtherState others[OtherCount];
 
@@ -14034,10 +14036,20 @@ namespace tsl {
             prepareFlagsDir();
             u64 pid = 0;
             svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
-            if (FILE* f = std::fopen(ownPath(), "w")) {
-                std::fprintf(f, "%llu %d %d %llu\n", static_cast<unsigned long long>(pid),
-                             static_cast<int>(ownX.load(std::memory_order_acquire)), static_cast<int>(WindowWidth),
-                             static_cast<unsigned long long>(ownSerial.load(std::memory_order_acquire)));
+            // Строка одной длины поверх прежней, без обнуления файла: сосед, читающий в этот миг, не увидит пустой файл (и не
+            // решит, что окно закрылось).
+            char line[64];
+            int n = std::snprintf(line, sizeof(line), "%llu %d %d %llu %d", static_cast<unsigned long long>(pid),
+                                  static_cast<int>(ownX.load(std::memory_order_acquire)), static_cast<int>(WindowWidth),
+                                  static_cast<unsigned long long>(ownSerial.load(std::memory_order_acquire)),
+                                  hasButtons() ? 1 : 0);
+            if (n < 0 || n > 62) n = 62;
+            std::memset(line + n, ' ', 62 - n);
+            line[62] = '\n';
+            FILE* f = std::fopen(ownPath(), "r+");
+            if (!f) f = std::fopen(ownPath(), "w");
+            if (f) {
+                std::fwrite(line, 1, 63, f);
                 std::fclose(f);
             }
         }
@@ -14047,10 +14059,12 @@ namespace tsl {
             for (int i = 0; i < OtherCount; ++i) {
                 const OtherSpec spec = otherSpec(i);
                 unsigned long long pid = 0, serial = 0;
-                int x = 0, width = 0;
+                int x = 0, width = 0, claim = 0;
                 bool open = false;
                 if (FILE* f = std::fopen(spec.path, "r")) {
-                    open = std::fscanf(f, "%llu %d %d %llu", &pid, &x, &width, &serial) == 4;
+                    const int fields = std::fscanf(f, "%llu %d %d %llu %d", &pid, &x, &width, &serial, &claim);
+                    open = fields >= 4;
+                    if (fields < 5) claim = 0;
                     std::fclose(f);
                 }
                 if (open) {
@@ -14060,6 +14074,7 @@ namespace tsl {
                 if (open) {
                     others[i].x.store(static_cast<s32>(x), std::memory_order_release);
                     others[i].serial.store(static_cast<u64>(serial), std::memory_order_release);
+                    others[i].buttons.store(claim != 0, std::memory_order_release);
                 }
                 others[i].open.store(open, std::memory_order_release);
             }
@@ -14081,6 +14096,12 @@ namespace tsl {
                 ownX.store(static_cast<s32>(ult::layerEdge), std::memory_order_release);
                 ownVersion.fetch_add(1, std::memory_order_acq_rel);
             }
+            // Кнопки пришли или ушли — переписать файл: сосед узнает, у кого они были, если это окно закроется.
+            static bool claimed = false;
+            if (open && hasButtons() != claimed) {
+                claimed = hasButtons();
+                ownVersion.fetch_add(1, std::memory_order_acq_rel);
+            }
             static u32 written = 0;
             const u32 version = ownVersion.load(std::memory_order_acquire);
             if (version != written) {
@@ -14094,15 +14115,16 @@ namespace tsl {
             }
             if (lastReadNs != 0 && nowNs - lastReadNs < (docked() ? DockedReadIntervalNs : ReadIntervalNs)) return 0;
             lastReadNs = nowNs;
-            bool wasOpen[OtherCount];
+            bool wasOpen[OtherCount], wasButtons[OtherCount];
             u64 wasSerial[OtherCount];
             for (int i = 0; i < OtherCount; ++i) {
                 wasOpen[i] = others[i].open.load(std::memory_order_acquire);
                 wasSerial[i] = others[i].serial.load(std::memory_order_acquire);
+                wasButtons[i] = others[i].buttons.load(std::memory_order_acquire);
             }
             readOther();
             u32 events = 0;
-            bool anyOpen = false, anyWasOpen = false;
+            bool anyOpen = false, anyWasOpen = false, handedBack = false;
             const u64 mine = ownSerial.load(std::memory_order_acquire);
             for (int i = 0; i < OtherCount; ++i) {
                 anyWasOpen = anyWasOpen || wasOpen[i];
@@ -14117,9 +14139,17 @@ namespace tsl {
                     if (fresh && otherSpec(i).panel) events |= PanelOpened;
                 } else if (wasOpen[i] && otherSpec(i).panel) {
                     events |= PanelClosed;
+                } else if (wasOpen[i] && wasButtons[i]) {
+                    handedBack = true;
                 }
             }
             if (open && anyWasOpen && !anyOpen) buttons.store(true, std::memory_order_release);
+            // Оверлей с другой стороны закрылся с кнопками — они этому оверлею, а не никому (панель sys-quick берёт их, только
+            // когда окон рядом не осталось).
+            if (open && handedBack && !overlayAppletMode) {
+                buttons.store(true, std::memory_order_release);
+                log("buttons: the other overlay closed with them, taking them");
+            }
             return events;
         }
 
@@ -14462,10 +14492,25 @@ namespace tsl {
             static bool started = false;
             if (!started) {
                 started = true;
+                u64 poolTotal = 0, poolUsed = 0;
+                svcGetSystemInfo(&poolTotal, 0, INVALID_HANDLE, 2);
+                svcGetSystemInfo(&poolUsed, 1, INVALID_HANDLE, 2);
+                log("start: system pool free %llu KB", static_cast<unsigned long long>((poolTotal - poolUsed) / 1024));
                 if (!shown) {
                     log("start: showing on the right");
                     return 1;
                 }
+            }
+            // Кнопка питания: консоль уходит в сон — выйти заранее. Второй загрузчик держит ~6 МБ системного пула, а сну
+            // их нужно столько же свободными (иначе падает omm).
+            HidSleepButtonState sleepState{};
+            if (hidGetSleepButtonStates(&sleepState, 1) != 0 && (sleepState.buttons & 1)) {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    log("power button: closing before sleep");
+                }
+                return 2;
             }
             static u64 lastRequestNs = 0;
             if (nowNs - lastRequestNs < 300'000'000ULL) return 0;
@@ -16158,6 +16203,8 @@ namespace tsl {
             // окно ждёт исхода нажатия HOME), апплет его включает сам.
             dock::startup();
             if (!overlayAppletMode) dock::log("home state: activate rc=0x%x", static_cast<unsigned>(hidsysActivateHomeButton()));
+            // Правому оверлею — и состояние кнопки питания: перед сном он выходит (dock::dockedFollow).
+            if (dock::docked()) dock::log("sleep state: activate rc=0x%x", static_cast<unsigned>(hidsysActivateSleepButton()));
             
             // Clear any stale input from both controllers
             padUpdate(&pad_p1);
