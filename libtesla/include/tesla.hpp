@@ -14460,8 +14460,14 @@ namespace tsl {
         // Отпустили. Брошенное на открытую панель sys-quick — в меню HOME; оверлей из меню HOME, брошенный влево, — обратно
         // в первый загрузчик; иначе окно — к ближнему краю, туда же, куда его ставит запуск с right_alignment.
         inline Drop drop() {
-            const bool right = static_cast<s32>(ult::layerEdge) + WindowWidth / 2 >= 640;
+            bool right = static_cast<s32>(ult::layerEdge) + WindowWidth / 2 >= 640;
             dragging.store(false, std::memory_order_release);
+            // Справа стоит оверлей второго загрузчика, а это окно туда переехать не может (Ryzhand, монитор): к левому
+            // краю, иначе окна легли бы друг на друга.
+            if (right && !docked() && !canDock() && dockedWindowOpen()) {
+                right = false;
+                log("move: the right side is taken, window back to the left edge");
+            }
             if (docked() && !right) {
                 if (writeRequest(UndockRequestPath, ult::OVERLAY_PATH + lastOverlayFilename, selfArgs())) {
                     log("move: back from the HOME menu to the first loader");
