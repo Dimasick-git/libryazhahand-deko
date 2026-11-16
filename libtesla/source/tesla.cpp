@@ -663,8 +663,13 @@ namespace hlp {
 
         // Панель sys-quick открыта (tsl::dock): ввод у неё не отнимаем — касания нужны ей, а игру держит она сама.
         // Возвращаем же всегда: оверлей мог отнять его, когда панель была закрыта, а теперь она открылась (долгий HOME).
+        // Окно уходит: свой файл — прочь до проверки соседей. Из двух оверлеев, уходящих разом (тап по игре), второй тогда
+        // не увидит первого и вернёт ввод игре.
+        if (!enabled && updateGlobalFlag) dock::dropOwn();
         if (updateGlobalFlag) dock::readOther();
         const bool panelOpen = dock::active() && dock::panelOpen();
+        // Оверлей с другой стороны ещё открыт — ввод остаётся у оверлеев: ни игре, ни системе его не возвращаем.
+        const bool hold = enabled || (dock::active() && dock::otherOverlayOpen());
 
         u64 applicationAruid = 0, appletAruid = 0;
 
@@ -677,7 +682,7 @@ namespace hlp {
             if (appletAruid == 0) continue;
             // Открытой панели sys-quick ввод возвращаем всегда: оверлей мог отнять его до её открытия.
             const bool keepPanel = panelOpen && programId == dock::OverlayAppletId;
-            hidsysEnableAppletToGetInput(keepPanel ? true : !enabled, appletAruid);
+            hidsysEnableAppletToGetInput(keepPanel ? true : !hold, appletAruid);
         }
 
 
@@ -689,8 +694,8 @@ namespace hlp {
         // re-enables it.  Harmless-looking as a one-shot, but any repeated
         // caller (foreground re-assert burst) turns it into constant input
         // strobing that visibly halts overlay navigation.
-        if (applicationAruid != 0 && (enabled || !panelOpen))
-            hidsysEnableAppletToGetInput(!enabled, applicationAruid);
+        if (applicationAruid != 0 && (hold || !panelOpen))
+            hidsysEnableAppletToGetInput(!hold, applicationAruid);
 
         hidsysEnableAppletToGetInput(true, 0);
     }

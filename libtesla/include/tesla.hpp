@@ -13863,24 +13863,24 @@ namespace tsl {
 
     // ── Окна на одном экране: оверлей, панель sys-quick и оверлей в меню HOME ─
     //
-    // Оверлеи (ovlloader), sys-quick (системный апплет вместо overlayDisp) и второй загрузчик (0x420000000007E51C — оверлей,
-    // перенесённый в меню HOME) — разные процессы, касания видят все. Каждый пишет, где открыто его окно, в маленький файл
-    // в config/ryazhahand/flags/ и читает чужие (фоновый поток: пока своё окно открыто — раз в 150 мс; оверлей в меню
-    // HOME — всегда, раз в 100 мс, он показывается вместе с панелью). Файл процесса, которого уже нет, не в счёт; свои
-    // файлы процесс стирает при запуске.
+    // Оверлеи (ovlloader), sys-quick (системный апплет вместо overlayDisp) и второй загрузчик (0x420000000007E51C — правый
+    // оверлей: из плитки sys-quick или перенесённый) — разные процессы, касания видят все. Каждый пишет, где открыто его
+    // окно, в маленький файл в config/ryazhahand/flags/ и читает чужие (фоновый поток: пока своё окно открыто — раз в
+    // 150 мс; правый оверлей — всегда, раз в 100 мс). Файл процесса, которого уже нет, не в счёт; свои файлы процесс
+    // стирает при запуске.
     // - Касание внутри чужого окна — чужое: своё окно не прячется и отдаёт кнопки. Окна у одного края: сверху оверлей,
     //   панель под ним.
     // - Касание внутри своего окна забирает кнопки. Окно, открытое позже, получает их сразу.
     // - Касание мимо всех окон прячет своё окно, как раньше.
     // - Пока панель sys-quick открыта, оверлей не отнимает у неё ввод (hid:sys), а возвращает, и не возвращает ввод игре,
     //   когда прячется: игру держит панель. Закроется панель раньше оверлея — оверлей снова заберёт ввод у игры.
+    // - Пока открыт оверлей с другой стороны, уходящий ввод игре не возвращает: его вернёт последний.
     // Нет чужих окон — всё как было.
     //
     // Перенос: окно оверлея тащится пальцем (за шапку, подержав палец или двумя пальцами) и встаёт к ближнему краю, место —
-    // right_alignment в config.ini Ryzhand. Брошенное на открытую панель sys-quick переезжает в меню HOME: второй загрузчик
-    // поднимает тот же оверлей справа, первый возвращается к Ryzhand — два оверлея сразу. Оверлей в меню HOME
-    // показывается и прячется вместе с панелью, B на его первой странице сворачивает его до следующего открытия меню,
-    // брошенный влево — возвращается в первый загрузчик.
+    // right_alignment в config.ini Ryzhand. Брошенное на правую половину переезжает во второй загрузчик: тот поднимает тот же
+    // оверлей справа, первый возвращается к Ryzhand — два оверлея сразу. Правый оверлей показывается на запуске и стоит,
+    // пока его не закроют (B на первой странице, HOME, тап мимо окон); брошенный влево — возвращается в первый загрузчик.
     namespace dock {
         inline constexpr const char* FlagsDir          = "sdmc:/config/ryazhahand/flags/";
         inline constexpr const char* OverlayWindowPath = "sdmc:/config/ryazhahand/flags/OVERLAY_WINDOW.flag";
@@ -13963,8 +13963,6 @@ namespace tsl {
         inline std::atomic<bool> dragging{false};
         // Окно перенесли: 1 — влево, 2 — вправо; в config.ini пишет фоновый поток.
         inline std::atomic<u8> savedSide{0};
-        // Оверлей в меню HOME свёрнут кнопкой B — до следующего открытия меню.
-        inline std::atomic<bool> dockedMinimized{false};
 
         // Окно — панель 448x720 (HUD монитора и полноэкранные режимы — не окно).
         inline bool active() { return ult::correctFrameSize; }
@@ -14127,10 +14125,7 @@ namespace tsl {
 
         // Выход процесса: своего окна больше нет. Файл — всегда: окно могли спрятать прямо перед выходом (запуск другого
         // оверлея), и фоновый поток, уже остановленный, его не стёр.
-        inline void clearRunning();
-
         inline void clearOwn() {
-            clearRunning();
             if (!active()) return;
             ownOpen.store(false, std::memory_order_release);
             std::remove(ownPath());
@@ -14225,6 +14220,12 @@ namespace tsl {
         }
 
         inline void publishRunning() {
+        #if IS_LAUNCHER_DIRECTIVE
+            // Ryzhand: argv[0] у него — имя прошлого оверлея (загрузчик оставляет его для прыжка по списку), не своё. Слева
+            // сейчас меню, а не оверлей, — файла нет.
+            if (!overlayAppletMode) std::remove(RunningPathA);
+            return;
+        #endif
             if (overlayAppletMode || lastOverlayFilename.empty()) return;
             prepareFlagsDir();
             u64 pid = 0;
@@ -14254,6 +14255,9 @@ namespace tsl {
         // Первый загрузчик запускает оверлей, а тот же самый открыт в меню HOME — закрыть его там (DOCK_CLOSE), не закрылся
         // за 1,5 с — снять второй загрузчик.
         inline void freeSameInSecond() {
+        #if IS_LAUNCHER_DIRECTIVE
+            return;   // Ryzhand: имя в argv[0] у него чужое, а сам он справа не бывает
+        #endif
             if (overlayAppletMode || docked() || lastOverlayFilename.empty()) return;
             if (runningIn(true) != lastOverlayFilename) return;
             log("%s is open in the HOME menu too: closing it there", lastOverlayFilename.c_str());
@@ -14267,6 +14271,22 @@ namespace tsl {
             }
             std::remove(DockClosePath);
             terminateSecond();
+        }
+
+        // Правый оверлей поднят переносом: тот же оверлей слева ещё закрывается и держит свои службы (бывают на одну
+        // сессию) — подождать, пока отпустит, до 3 с.
+        inline void waitSameInFirst() {
+            if (!docked() || lastOverlayFilename.empty()) return;
+            if (runningIn(false) != lastOverlayFilename) return;
+            log("%s is still closing on the left: waiting", lastOverlayFilename.c_str());
+            for (int i = 1; i <= 60; ++i) {
+                svcSleepThread(50'000'000ULL);
+                if (runningIn(false) != lastOverlayFilename) {
+                    log("the left side let it go after %d ms", i * 50);
+                    return;
+                }
+            }
+            log("the left side still holds %s, starting anyway", lastOverlayFilename.c_str());
         }
 
         // Открыть оверлей в меню HOME (второй загрузчик): из плитки sys-quick или переносом окна. Запрос — второму загрузчику,
@@ -14434,10 +14454,19 @@ namespace tsl {
             return Drop::Snapped;
         }
 
-        // Правый оверлей (второй загрузчик, фоновый поток): другой оверлей на его место (DOCK_REQUEST) или закрыть его
-        // (DOCK_CLOSE) — выйти. 2 — выйти, 0 — ничего. Меню HOME он больше не ждёт: стоит, пока его не закроют.
-        inline int dockedFollow(u64 nowNs, bool) {
+        // Правый оверлей (второй загрузчик, фоновый поток): на запуске — показаться (1); другой оверлей на его место
+        // (DOCK_REQUEST) или закрыть его (DOCK_CLOSE) — выйти (2); иначе 0. Меню HOME он не ждёт: стоит, пока не закроют.
+        inline int dockedFollow(u64 nowNs, bool shown) {
             if (!docked()) return 0;
+            // Запускается он спрятанным (--direct), а поднят по запросу (плитка или перенос) — показаться сразу, один раз.
+            static bool started = false;
+            if (!started) {
+                started = true;
+                if (!shown) {
+                    log("start: showing on the right");
+                    return 1;
+                }
+            }
             static u64 lastRequestNs = 0;
             if (nowNs - lastRequestNs < 300'000'000ULL) return 0;
             lastRequestNs = nowNs;
@@ -14455,6 +14484,21 @@ namespace tsl {
             for (int i = 0; i < OtherCount; ++i)
                 if (others[i].open.load(std::memory_order_acquire)) return true;
             return false;
+        }
+
+        // Открыто ли окно оверлея с другой стороны (не панель sys-quick): у левого — правое, у правого — левое.
+        inline bool otherOverlayOpen() {
+            for (int i = 0; i < OtherCount; ++i)
+                if (!otherSpec(i).panel && others[i].open.load(std::memory_order_acquire)) return true;
+            return false;
+        }
+
+        // Окно уходит (прячется, закрывается): файл — прочь сразу, не дожидаясь фонового потока.
+        inline void dropOwn() {
+            if (!active() || overlayAppletMode) return;
+            ownOpen.store(false, std::memory_order_release);
+            ownVersion.fetch_add(1, std::memory_order_acq_rel);
+            std::remove(ownPath());
         }
 
         // Окно без кнопок, когда рядом есть другое, — притемнено: видно, где сейчас кнопки. Меню HOME, уступившее место
@@ -16205,16 +16249,12 @@ namespace tsl {
                     tsl::Overlay::get()->hide();
                     shData->overlayOpen = false;
                 }
-                // Оверлей в меню HOME показывается и прячется вместе с панелью.
+                // Правый оверлей: на запуске — показаться; другой на его место или закрыли слева — выйти.
                 if (dock::docked()) {
                     switch (dock::dockedFollow(nowNs, shData->overlayOpen.load(std::memory_order_acquire))) {
                         case 1:
                             ueventSignal(&shData->comboEvent);
                             mainComboHasTriggered.store(true, std::memory_order_release);
-                            break;
-                        case -1:
-                            tsl::Overlay::get()->hide();
-                            shData->overlayOpen = false;
                             break;
                         case 2:
                             dock::log("closing: another overlay takes the right side, or closed from the left");
@@ -17843,6 +17883,7 @@ namespace tsl {
         // службы бывают на одну сессию, и этот экземпляр повис бы на них.
         dock::publishRunning();
         dock::freeSameInSecond();
+        dock::waitSameInFirst();
 
         // Initialize overlay services & screen
         tsl::hlp::doWithSmSession([&overlay]{
@@ -17947,7 +17988,9 @@ namespace tsl {
                 const bool inOverlay = (overlayIt == project.end() ||
                                         overlayIt->second != ult::FALSE_STR);
         
-                if (inOverlay && directMode) {
+                // Правый оверлей (второй загрузчик) эту отметку не трогает: она — левой стороны, по ней Ryzhand после
+                // закрытия левого оверлея возвращается на экран.
+                if (inOverlay && directMode && !overlayDockedMode()) {
                     project[ult::IN_OVERLAY_STR] = ult::FALSE_STR;
                     ult::saveIniFileData(ult::RYZHAND_CONFIG_INI_PATH, configData);
                 }
@@ -18251,6 +18294,8 @@ namespace tsl {
             hlp::requestForeground(false);
             overlay->exitScreen();
             overlay->exitServices();
+            // Службы отпущены: этого оверлея здесь больше нет (тот же оверлей в другом загрузчике ждёт этого).
+            dock::clearRunning();
             delete overlay;
             
             #if !IS_LAUNCHER_DIRECTIVE
