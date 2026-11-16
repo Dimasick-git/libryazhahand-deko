@@ -14117,7 +14117,10 @@ namespace tsl {
 
         // Выход процесса: своего окна больше нет. Файл — всегда: окно могли спрятать прямо перед выходом (запуск другого
         // оверлея), и фоновый поток, уже остановленный, его не стёр.
+        inline void clearRunning();
+
         inline void clearOwn() {
+            clearRunning();
             if (!active()) return;
             ownOpen.store(false, std::memory_order_release);
             std::remove(ownPath());
@@ -14189,6 +14192,73 @@ namespace tsl {
         #endif
         }
 
+        // Какой оверлей в каком загрузчике (первый — RUNNING_A, второй — RUNNING_B): pid и имя файла. Службы оверлеев бывают
+        // на одну сессию — второй экземпляр того же оверлея повис бы на них.
+        inline constexpr const char* RunningPathA  = "sdmc:/config/ryazhahand/flags/RUNNING_A.flag";
+        inline constexpr const char* RunningPathB  = "sdmc:/config/ryazhahand/flags/RUNNING_B.flag";
+        inline constexpr const char* DockClosePath = "sdmc:/config/ryazhahand/flags/DOCK_CLOSE";
+
+        inline const char* runningPath() { return docked() ? RunningPathB : RunningPathA; }
+
+        // Оверлей в первом (second=false) или втором загрузчике; пусто — никакого (процесса нет или файл старый).
+        inline std::string runningIn(bool second) {
+            FILE* f = std::fopen(second ? RunningPathB : RunningPathA, "r");
+            if (!f) return {};
+            unsigned long long pid = 0;
+            char name[256] = {};
+            const bool ok = std::fscanf(f, "%llu %255s", &pid, name) == 2;
+            std::fclose(f);
+            if (!ok) return {};
+            u64 livePid = 0;
+            if (R_FAILED(pmdmntGetProcessId(&livePid, second ? DockLoaderId : OverlayLoaderId)) || livePid != pid) return {};
+            return name;
+        }
+
+        inline void publishRunning() {
+            if (overlayAppletMode || lastOverlayFilename.empty()) return;
+            prepareFlagsDir();
+            u64 pid = 0;
+            svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
+            if (FILE* f = std::fopen(runningPath(), "w")) {
+                std::fprintf(f, "%llu %s\n", static_cast<unsigned long long>(pid), lastOverlayFilename.c_str());
+                std::fclose(f);
+            }
+        }
+
+        inline void clearRunning() {
+            if (!overlayAppletMode) std::remove(runningPath());
+        }
+
+        // Второй загрузчик повис (оверлей застрял на запуске) — снять его.
+        inline void terminateSecond() {
+            Result rc = pmshellInitialize();
+            if (R_SUCCEEDED(rc)) {
+                rc = pmshellTerminateProgram(DockLoaderId);
+                pmshellExit();
+            }
+            std::remove(RunningPathB);
+            std::remove(DockedWindowPath);
+            log("second loader terminated rc=0x%x", static_cast<unsigned>(rc));
+        }
+
+        // Первый загрузчик запускает оверлей, а тот же самый открыт в меню HOME — закрыть его там (DOCK_CLOSE), не закрылся
+        // за 1,5 с — снять второй загрузчик.
+        inline void freeSameInSecond() {
+            if (overlayAppletMode || docked() || lastOverlayFilename.empty()) return;
+            if (runningIn(true) != lastOverlayFilename) return;
+            log("%s is open in the HOME menu too: closing it there", lastOverlayFilename.c_str());
+            if (FILE* f = std::fopen(DockClosePath, "w")) std::fclose(f);
+            for (int i = 0; i < 30; ++i) {
+                svcSleepThread(50'000'000ULL);
+                if (runningIn(true).empty()) {
+                    std::remove(DockClosePath);
+                    return;
+                }
+            }
+            std::remove(DockClosePath);
+            terminateSecond();
+        }
+
         // Открыть оверлей в меню HOME (второй загрузчик): из плитки sys-quick или переносом окна. Запрос — второму загрузчику,
         // не запущен — запустить; уже держит оверлей — тот сам уступит место. Ждём, что запрос взяли (файл исчезает): не
         // взяли за 2 с (нет памяти, сбой) — ничего не переезжает, оверлей остаётся, где был.
@@ -14214,6 +14284,24 @@ namespace tsl {
             for (int i = 0; i < 40; ++i) {
                 svcSleepThread(50'000'000ULL);
                 if (!ult::isFile(DockRequestPath)) return true;
+            }
+            // Запрос не взят: второй загрузчик повис на прошлом оверлее — снять и запустить заново, один раз.
+            if (R_SUCCEEDED(pmdmntGetProcessId(&pid, DockLoaderId)) && pid != 0) {
+                log("home menu: the second loader is stuck, restarting it");
+                terminateSecond();
+                svcSleepThread(200'000'000ULL);
+                Result rc = pmshellInitialize();
+                if (R_SUCCEEDED(rc)) {
+                    const NcmProgramLocation location = { .program_id = DockLoaderId, .storageID = NcmStorageId_None };
+                    rc = pmshellLaunchProgram(0, &location, &pid);
+                    pmshellExit();
+                }
+                if (R_SUCCEEDED(rc)) {
+                    for (int i = 0; i < 40; ++i) {
+                        svcSleepThread(50'000'000ULL);
+                        if (!ult::isFile(DockRequestPath)) return true;
+                    }
+                }
             }
             std::remove(DockRequestPath);
             log("home menu: the second loader did not take the request (see config/nx-ovlloader-dock/log.txt)");
@@ -14344,13 +14432,15 @@ namespace tsl {
             int action = 0;
             if (panel && !lastPanel) dockedMinimized.store(false, std::memory_order_release);
             if (panel && !lastPanel && !shown) action = 1;
-            else if (!panel && shown) action = -1;
+            // Меню HOME закрылось — оверлей выходит, а не прячется: спрятанный он держал бы свои службы и память, и тот же
+            // оверлей слева (или снова из плитки) висел бы на них. Плитка откроет его заново.
+            else if (!panel && (shown || lastPanel)) action = 2;
             if (panel != lastPanel) log("home menu %s", panel ? "opened" : "closed");
             lastPanel = panel;
             static u64 lastRequestNs = 0;
             if (nowNs - lastRequestNs >= 300'000'000ULL) {
                 lastRequestNs = nowNs;
-                if (ult::isFile(DockRequestPath)) action = 2;
+                if (ult::isFile(DockRequestPath) || ult::isFile(DockClosePath)) action = 2;
             }
             return action;
         }
@@ -15044,7 +15134,9 @@ namespace tsl {
                         // Свайп от левого края открывает оверлей — панель sys-quick от него не прячется.
                         const bool swipe = overlayAppletMode && !own && ult::useSwipeToOpen &&
                                            tx <= 32 + static_cast<s32>(ult::swipeOffset);
-                        if (other || swipe) {
+                        // Оверлей в меню HOME мимо своего окна не прячется: касание по игре закроет меню HOME, он выйдет с ним.
+                        const bool dockedAside = dock::docked() && !own;
+                        if (other || swipe || dockedAside) {
                             dockTouch = 2;
                             if (other) dock::buttons.store(false, std::memory_order_release);
                         } else {
@@ -17707,6 +17799,11 @@ namespace tsl {
 
         // Parse Tesla settings
         impl::parseOverlaySettings();
+
+        // Окна на одном экране: какой оверлей в этом загрузчике; тот же самый во втором (меню HOME) — закрыть там, его
+        // службы бывают на одну сессию, и этот экземпляр повис бы на них.
+        dock::publishRunning();
+        dock::freeSameInSecond();
 
         // Initialize overlay services & screen
         tsl::hlp::doWithSmSession([&overlay]{
