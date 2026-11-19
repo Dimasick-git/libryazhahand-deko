@@ -63,6 +63,7 @@
 //#endif
 
 
+#include <cerrno>
 #include <ryz.hpp>
 #include <switch.h>
 #include <arm_neon.h>
@@ -13891,6 +13892,9 @@ namespace tsl {
     // оверлей справа, первый возвращается к Ryzhand — два оверлея сразу. Правый оверлей показывается на запуске и стоит,
     // пока его не закроют (B на первой странице, HOME, тап мимо окон); брошенный влево — возвращается в первый загрузчик.
     namespace dock {
+        // Файл не открылся, потому что его нет (а не потому, что сосед держит его открытым).
+        inline bool fileMissing() { return errno == ENOENT; }
+
         inline constexpr const char* FlagsDir          = "sdmc:/config/ryazhahand/flags/";
         inline constexpr const char* OverlayWindowPath = "sdmc:/config/ryazhahand/flags/OVERLAY_WINDOW.flag";
         inline constexpr const char* PanelWindowPath   = "sdmc:/config/ryazhahand/flags/SYS_QUICK_PANEL.flag";
@@ -14052,11 +14056,9 @@ namespace tsl {
             ready = true;
         }
 
-        inline void writeOwn() {
-            if (!ownOpen.load(std::memory_order_acquire)) {
-                std::remove(ownPath());
-                return;
-            }
+        inline bool writeOwn() {
+            if (!ownOpen.load(std::memory_order_acquire))
+                return std::remove(ownPath()) == 0 || fileMissing();
             prepareFlagsDir();
             u64 pid = 0;
             svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
@@ -14070,12 +14072,12 @@ namespace tsl {
             if (n < 0 || n > 62) n = 62;
             std::memset(line + n, ' ', 62 - n);
             line[62] = '\n';
+            // Создаётся, только когда файла нет: занятый соседом файл через «w» затёрся бы пустым.
             FILE* f = std::fopen(ownPath(), "r+");
-            if (!f) f = std::fopen(ownPath(), "w");
-            if (f) {
-                std::fwrite(line, 1, 63, f);
-                std::fclose(f);
-            }
+            if (!f && fileMissing()) f = std::fopen(ownPath(), "w");
+            if (!f) return false;
+            const bool written = std::fwrite(line, 1, 63, f) == 63;
+            return std::fclose(f) == 0 && written;
         }
 
         // Чужие окна из файлов; файл остался от процесса, которого уже нет (перезапуск, сбой), — окна нет.
@@ -14085,11 +14087,16 @@ namespace tsl {
                 unsigned long long pid = 0, serial = 0;
                 int x = 0, width = 0, claim = 0;
                 bool open = false;
-                if (FILE* f = std::fopen(spec.path, "r")) {
+                FILE* f = std::fopen(spec.path, "r");
+                // Файл занят — сосед как раз его пишет — окно какое было.
+                if (!f && !fileMissing()) continue;
+                if (f) {
                     const int fields = std::fscanf(f, "%llu %d %d %llu %d", &pid, &x, &width, &serial, &claim);
-                    open = fields >= 4;
-                    if (fields < 5) claim = 0;
                     std::fclose(f);
+                    // Недописан (создаётся прямо сейчас) — тоже как было.
+                    if (fields < 4) continue;
+                    open = true;
+                    if (fields < 5) claim = 0;
                 }
                 if (open) {
                     u64 livePid = 0;
@@ -14126,12 +14133,11 @@ namespace tsl {
                 claimed = hasButtons();
                 ownVersion.fetch_add(1, std::memory_order_acq_rel);
             }
+            // Не записалось (файл в этот миг читает сосед — fs не даёт открыть его на запись) — снова на следующем
+            // проходе. Раньше запись была одна: правое окно так и оставалось для sys-quick невидимым.
             static u32 written = 0;
             const u32 version = ownVersion.load(std::memory_order_acquire);
-            if (version != written) {
-                written = version;
-                writeOwn();
-            }
+            if (version != written && writeOwn()) written = version;
             static u64 lastReadNs = 0;
             if (!open && !docked()) {
                 lastReadNs = 0;
@@ -14179,10 +14185,14 @@ namespace tsl {
 
         // Выход процесса: своего окна больше нет. Файл — всегда: окно могли спрятать прямо перед выходом (запуск другого
         // оверлея), и фоновый поток, уже остановленный, его не стёр.
+        inline void removeRetrying(const char* path) {
+            for (int i = 0; i < 20 && std::remove(path) != 0 && !fileMissing(); ++i) svcSleepThread(10'000'000ULL);
+        }
+
         inline void clearOwn() {
             if (!active()) return;
             ownOpen.store(false, std::memory_order_release);
-            std::remove(ownPath());
+            removeRetrying(ownPath());
         }
 
         // Слой — в координатах vi (cfg::ScreenWidth x cfg::ScreenHeight), касания — 1280x720.
@@ -14291,7 +14301,7 @@ namespace tsl {
         }
 
         inline void clearRunning() {
-            if (!overlayAppletMode) std::remove(runningPath());
+            if (!overlayAppletMode) removeRetrying(runningPath());
         }
 
         // Второй загрузчик повис (оверлей застрял на запуске) — снять его.
@@ -14562,7 +14572,7 @@ namespace tsl {
             if (!active() || overlayAppletMode) return;
             ownOpen.store(false, std::memory_order_release);
             ownVersion.fetch_add(1, std::memory_order_acq_rel);
-            std::remove(ownPath());
+            removeRetrying(ownPath());
         }
 
         // Процесс запустился: свои файлы от прошлого запуска (перезагрузка, сбой) — прочь. pid после перезагрузки бывает
@@ -15267,7 +15277,12 @@ namespace tsl {
                         // Свайп от левого края открывает оверлей — панель sys-quick от него не прячется.
                         const bool swipe = overlayAppletMode && !own && ult::useSwipeToOpen &&
                                            tx <= 32 + static_cast<s32>(ult::swipeOffset);
-                        if (other || swipe) {
+                        // Мимо всех окон: правый оверлей так не закрывается никогда, левый — пока рядом открыто другое окно.
+                        // Два меню рядом — две системы: касание по игре не закрывает ни одно.
+                        const bool keepOpen = !own && !other && !swipe && !overlayAppletMode &&
+                                              (dock::docked() || dock::anyOtherOpen());
+                        if (keepOpen) dock::log("touch outside the windows at x=%d: staying open", static_cast<int>(tx));
+                        if (other || swipe || keepOpen) {
                             dockTouch = 2;
                             if (other && dock::buttons.exchange(false, std::memory_order_acq_rel))
                                 dock::log("buttons: touched another window");
@@ -15843,7 +15858,10 @@ namespace tsl {
             #if IS_STATUS_MONITOR_DIRECTIVE
                     if (FullMode && !deactivateOriginalFooter) this->hide();
             #else
-                    if (!disableHiding) this->hide();
+                    if (!disableHiding) {
+                        dock::log("touch outside the window at x=%d: hiding", static_cast<int>(touchPos.x));
+                        this->hide();
+                    }
             #endif
                 }
                 ult::stillTouching.store(true, std::memory_order_release);
@@ -17201,6 +17219,7 @@ namespace tsl {
                         if (!tsl::overlayAppletMode && shData->overlayOpen && !disableHiding) { // overlay applet: HOME/power release must not close the quick menu; am sends short HOME as msg 20
                             // HOME: окно спрячется по отпусканию или вместе с открытием быстрых настроек (tsl::dock).
                             if (idx != WaiterObject_HomeButton || !dock::homeEvent(armTicksToNs(armGetSystemTick()))) {
+                                if (idx == WaiterObject_PowerButton) dock::log("power button: hiding");
                                 tsl::Overlay::get()->hide();
                                 shData->overlayOpen = false;
                             }
