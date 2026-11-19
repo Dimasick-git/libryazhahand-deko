@@ -4801,6 +4801,14 @@ namespace tsl {
                     return;
                 }
                 setLayerPosImpl(x, y);
+                // Стекло узнаёт своё окно на экране по месту слоя — новое место ему же.
+                if (ryzGpuSetLayerRect) {
+                    const float sw = float(cfg::ScreenWidth), sh = float(cfg::ScreenHeight);
+                    const float rect[4] = { float(x) / sw, float(y) / sh,
+                                            float(cfg::LayerWidth) / (float(cfg::FramebufferWidth) * sw),
+                                            float(cfg::LayerHeight) / (float(cfg::FramebufferHeight) * sh) };
+                    ryzGpuSetLayerRect(rect);
+                }
             }
 
             void updateLayerSize() {
@@ -14804,7 +14812,7 @@ namespace tsl {
         // Событие HOME. false — окно ждать не может (не панель 448x720), прятать сразу.
         // Перед hidsysActivateHomeButton: включая себе состояние HOME (запуск оверлея, выход из сна), процесс будит событие
         // HOME у всех. Метка — кто и когда; событие в пределах HomeActivateWindowNs от неё нажатием не считается.
-        inline constexpr u64 HomeActivateWindowNs = 600'000'000ULL;
+        inline constexpr u64 HomeActivateWindowNs = 800'000'000ULL;
 
         inline void announceHomeActivate() {
             prepareFlagsDir();
@@ -14845,8 +14853,11 @@ namespace tsl {
                 unsigned long long pid = 0;
                 u64 agoMs = 0;
                 if (homeFromActivation(armGetSystemTick(), pid, agoMs)) {
-                    log("home: process %llu turned its HOME state on %llu ms ago, not a press: window stays", pid,
-                        static_cast<unsigned long long>(agoMs));
+                    if (pid)
+                        log("home: process %llu is starting or turned its HOME state on %llu ms ago, not a press: window "
+                            "stays", pid, static_cast<unsigned long long>(agoMs));
+                    else
+                        log("home: another process is writing its HOME mark right now, not a press: window stays");
                     return true;
                 }
             }
@@ -16440,7 +16451,10 @@ namespace tsl {
         
             // Allow only Player 1 and handheld mode
             HidNpadIdType id_list[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
-            
+
+            // Настройка кнопок и состояние HOME ниже будят событие HOME у соседей — метка до них.
+            if (!overlayAppletMode) dock::announceHomeActivate();
+
             // Configure HID system to only listen to these IDs
             hidSetSupportedNpadIdType(id_list, 2);
             
@@ -18202,6 +18216,9 @@ namespace tsl {
         auto& overlay = tsl::Overlay::s_overlayInstance;
         overlay = new TOverlay();
         overlay->m_closeOnExit = (u8(launchFlags) & u8(impl::LaunchFlags::CloseOnExit)) == u8(impl::LaunchFlags::CloseOnExit);
+
+        // Запуск оверлея будит событие HOME у соседей (включение кнопок, состояние HOME) — метка заранее.
+        if (!overlayAppletMode) dock::announceHomeActivate();
 
         // Parse Tesla settings
         impl::parseOverlaySettings();

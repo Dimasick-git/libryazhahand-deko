@@ -562,6 +562,16 @@ void configure() {
 
 bool enabled() { return g_enabled.load(std::memory_order_relaxed); }
 
+// Середина своего слоя на экране (0..1, альбомная раскладка 1280x720): по ней захват узнаёт своё окно среди окон
+// размера буфера оверлея — их бывает два (оверлей слева и справа).
+bool layerCenter(float& x, float& y) {
+    if (!g_job.width || !g_job.height) return false;
+    const float* r = g_layerRect;
+    x = r[0] + r[2] * float(g_job.width) * 0.5f;
+    y = r[1] + r[3] * float(g_job.height) * 0.5f;
+    return true;
+}
+
 }  // namespace ryz::glass
 
 using namespace ryz::glass;

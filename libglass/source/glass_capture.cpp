@@ -11,6 +11,9 @@
 extern "C" Result ryzNvMapLoadRemote(NvMap* m, uint32_t id);
 
 namespace ryz::glass {
+
+bool layerCenter(float& x, float& y);   // glass_present.cpp: середина своего слоя на экране, 0..1
+
 namespace {
 
 constexpr uint32_t MinBytes = 0x10000;
@@ -270,9 +273,29 @@ bool DirectCapture::readFrame(DirectFrame& result) {
             if (!windows[i].address) continue;
             sceneLike[i] = true;
         }
+        // Своё окно — то из окон размера буфера оверлея, что стоит на месте своего слоя: оверлеев рядом бывает два (слева
+        // и справа), и самое переднее бывало чужим — стекло размывало то, что под соседним окном. Места слоя нет —
+        // самое переднее, как раньше.
         int overlay = -1;
-        for (unsigned i = 0; i < 3; ++i)
-            if (overlayLike[i] && (overlay < 0 || windows[i].depth < windows[overlay].depth)) overlay = int(i);
+        float layerX = 0.5f, layerY = 0.5f, best = 0.0f;
+        const bool byPlace = layerCenter(layerX, layerY);
+        for (unsigned i = 0; i < 3; ++i) {
+            if (!overlayLike[i]) continue;
+            const DcWindow& w = windows[i];
+            float score = float(w.depth);
+            if (byPlace) {
+                const float cx = (float(w.x) + float(w.extentX) * 0.5f) / float(sw);
+                const float cy = (float(w.y) + float(w.extentY) * 0.5f) / float(sh);
+                // Книжная панель портатива: альбомный x идёт вдоль её высоты снизу вверх, y — вдоль ширины.
+                const float lx = sw >= sh ? cx : 1.0f - cy, ly = sw >= sh ? cy : cx;
+                const float dx = lx - layerX, dy = ly - layerY;
+                score = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+            }
+            if (overlay < 0 || score < best) {
+                overlay = int(i);
+                best = score;
+            }
+        }
         if (overlay >= 0) {
             frame.overlay = windows[overlay];
             frame.overlayFound = true;
