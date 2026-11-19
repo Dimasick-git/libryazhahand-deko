@@ -1230,8 +1230,31 @@ namespace tsl {
         inline std::atomic<bool> stopping{false};
         inline std::atomic<int> state{0};   // 0 — потока нет, 1 — пишет он, 2 — потока нет и не будет: пишет добавивший
         inline Thread thread;
+        inline FsFileSystem sd;
+        inline bool sdOpen = false;
+        inline char out[Capacity * sizeof(Line::text) + 64];
 
-        // Накопленное — на карту по порядку; подряд идущие строки одного файла — одним открытием.
+        // На карту — своим подключением к ней, не через «sdmc:» newlib: оверлей может сам отмонтировать «sdmc»
+        // (FPSLocker в exitServices, doWithSDCardHandle), и fclose после этого падает в _close_r — так упал второй
+        // загрузчик 20.11. fs у libnx — домен: подключение лишней сессии не занимает.
+        inline void writeFile(const char* path, const char* data, size_t size) {
+            if (std::strncmp(path, "sdmc:", 5) == 0) path += 5;
+            if (!sdOpen) {
+                if (R_FAILED(fsOpenSdCardFileSystem(&sd))) return;
+                sdOpen = true;
+            }
+            constexpr u32 mode = FsOpenMode_Read | FsOpenMode_Write | FsOpenMode_Append;
+            FsFile file;
+            if (R_FAILED(fsFsOpenFile(&sd, path, mode, &file))) {
+                if (R_FAILED(fsFsCreateFile(&sd, path, 0, 0)) || R_FAILED(fsFsOpenFile(&sd, path, mode, &file))) return;
+            }
+            s64 offset = 0;
+            if (R_SUCCEEDED(fsFileGetSize(&file, &offset)))
+                fsFileWrite(&file, offset, data, size, FsWriteOption_Flush);
+            fsFileClose(&file);
+        }
+
+        // Накопленное — на карту по порядку; подряд идущие строки одного файла — одной записью.
         inline void flush() {
             if (!pending.load(std::memory_order_acquire)) return;
             mutexLock(&flushMutex);
@@ -1245,12 +1268,17 @@ namespace tsl {
             mutexUnlock(&mutex);
             for (u32 i = 0; i < n;) {
                 const char* path = batch[i].path;
-                FILE* f = std::fopen(path, "a");
-                if (f && lost && i == 0) std::fprintf(f, "[log] %u lines lost: the queue was full\n", static_cast<unsigned>(lost));
+                size_t size = 0;
+                if (lost && i == 0)
+                    size = static_cast<size_t>(std::snprintf(out, 64, "[log] %u lines lost: the queue was full\n",
+                                                             static_cast<unsigned>(lost)));
                 u32 j = i;
-                for (; j < n && batch[j].path == path; ++j)
-                    if (f) std::fputs(batch[j].text, f);
-                if (f) std::fclose(f);
+                for (; j < n && batch[j].path == path; ++j) {
+                    const size_t len = std::strlen(batch[j].text);
+                    std::memcpy(out + size, batch[j].text, len);
+                    size += len;
+                }
+                writeFile(path, out, size);
                 i = j;
             }
             mutexUnlock(&flushMutex);
@@ -1268,7 +1296,8 @@ namespace tsl {
             int expected = 0;
             if (state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
                 leventInit(&wake, false, true);
-                Result rc = threadCreate(&thread, run, nullptr, nullptr, 0x2000, 0x3b, -2);
+                // Приоритет фоновых потоков Tesla: под занятым ядром 3 (окно рисует без передышки) строки иначе стоят.
+                Result rc = threadCreate(&thread, run, nullptr, nullptr, 0x2000, 0x2c, -2);
                 if (R_SUCCEEDED(rc)) {
                     rc = threadStart(&thread);
                     if (R_FAILED(rc)) threadClose(&thread);
@@ -1304,6 +1333,12 @@ namespace tsl {
                 threadClose(&thread);
             }
             flush();
+            mutexLock(&flushMutex);
+            if (sdOpen) {
+                fsFsClose(&sd);
+                sdOpen = false;
+            }
+            mutexUnlock(&flushMutex);
         }
     }
 
@@ -14001,6 +14036,7 @@ namespace tsl {
         inline constexpr const char* HomeHeldPath      = "sdmc:/config/ryazhahand/flags/HOME_HELD.flag";
         inline constexpr const char* DockRequestPath   = "sdmc:/config/ryazhahand/flags/DOCK_REQUEST";
         inline constexpr const char* UndockRequestPath = "sdmc:/config/ryazhahand/flags/UNDOCK_REQUEST";
+        inline constexpr const char* HomeActivatePath  = "sdmc:/config/ryazhahand/flags/HOME_ACTIVATE.flag";
         inline constexpr u64 OverlayLoaderId = 0x420000000007E51AULL;   // nx-ovlloader
         inline constexpr u64 DockLoaderId    = 0x420000000007E51CULL;   // второй загрузчик: оверлей в меню HOME
         inline constexpr u64 OverlayAppletId = 0x010000000000100CULL;   // overlayDisp, у нас — sys-quick
@@ -14649,10 +14685,16 @@ namespace tsl {
             static bool started = false;
             if (!started) {
                 started = true;
-                u64 poolTotal = 0, poolUsed = 0;
+                // Свободно в системном пуле (тут живёт этот загрузчик) и в пуле апплетов (там первый — со стеклом): стеклу
+                // справа нужно ~8 МБ сверх кучи.
+                u64 poolTotal = 0, poolUsed = 0, appletTotal = 0, appletUsed = 0;
                 svcGetSystemInfo(&poolTotal, 0, INVALID_HANDLE, 2);
                 svcGetSystemInfo(&poolUsed, 1, INVALID_HANDLE, 2);
-                log("start: system pool free %llu KB", static_cast<unsigned long long>((poolTotal - poolUsed) / 1024));
+                svcGetSystemInfo(&appletTotal, 0, INVALID_HANDLE, 1);
+                svcGetSystemInfo(&appletUsed, 1, INVALID_HANDLE, 1);
+                log("start: system pool free %llu KB, applet pool free %llu KB",
+                    static_cast<unsigned long long>((poolTotal - poolUsed) / 1024),
+                    static_cast<unsigned long long>((appletTotal - appletUsed) / 1024));
                 if (!shown) {
                     log("start: showing on the right");
                     return 1;
@@ -14743,21 +14785,69 @@ namespace tsl {
         // Своё состояние HOME (или файл sys-quick) уже показывало нажатие: событие без нажатия — это отпускание.
         inline bool homeStateWorks = false;
         inline bool homeAppletWorks = false;
-        // Своё состояние HOME читалось (были отсчёты) в этом ожидании.
-        inline bool homeHoldKnown = false;
 
         // Событие HOME. false — окно ждать не может (не панель 448x720), прятать сразу.
+        // Перед hidsysActivateHomeButton: включая себе состояние HOME (запуск оверлея, выход из сна), процесс будит событие
+        // HOME у всех. Метка — кто и когда; событие в пределах HomeActivateWindowNs от неё нажатием не считается.
+        inline constexpr u64 HomeActivateWindowNs = 600'000'000ULL;
+
+        inline void announceHomeActivate() {
+            prepareFlagsDir();
+            u64 pid = 0;
+            svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
+            char line[48];
+            const int n = std::snprintf(line, sizeof(line), "%llu %llu\n", static_cast<unsigned long long>(pid),
+                                        static_cast<unsigned long long>(armGetSystemTick()));
+            // Файл в этот миг читает сосед (fs не даёт открыть) — снова, недолго: включение ждёт метку.
+            for (int i = 0; i < 10; ++i) {
+                if (FILE* f = std::fopen(HomeActivatePath, "w")) {
+                    std::fwrite(line, 1, static_cast<size_t>(n), f);
+                    std::fclose(f);
+                    return;
+                }
+                svcSleepThread(5'000'000ULL);
+            }
+        }
+
+        // Событие HOME — от включения состояния кнопки (своего или чужого), а не нажатие? Метку как раз пишут — тоже да.
+        inline bool homeFromActivation(u64 nowTick, unsigned long long& pid, u64& agoMs) {
+            FILE* f = std::fopen(HomeActivatePath, "r");
+            if (!f) return !fileMissing();
+            unsigned long long tick = 0;
+            const bool ok = std::fscanf(f, "%llu %llu", &pid, &tick) == 2;
+            std::fclose(f);
+            if (!ok) return true;
+            if (tick > nowTick) return false;
+            const u64 ago = armTicksToNs(nowTick - tick);
+            agoMs = ago / 1000000ULL;
+            return ago < HomeActivateWindowNs;
+        }
+
         inline bool homeEvent(u64 nowNs) {
             if (!active()) return false;
             if (homeHoldStartNs != 0) return true;   // событие посреди того же нажатия
+            {
+                unsigned long long pid = 0;
+                u64 agoMs = 0;
+                if (homeFromActivation(armGetSystemTick(), pid, agoMs)) {
+                    log("home: process %llu turned its HOME state on %llu ms ago, not a press: window stays", pid,
+                        static_cast<unsigned long long>(agoMs));
+                    return true;
+                }
+            }
             homeHoldStartNs = nowNs;
             homeHoldOwnDown = false;
             homeHoldAppletDown = false;
-            homeHoldKnown = false;
             readOther();
             homeHoldPanelSerial = panelSerial();
             log("home: pressed, waiting");
             return true;
+        }
+
+        // Окно открыто, кнопки у соседа, а сосед открыт: оно не главное — кадры реже (главный цикл).
+        inline bool inactiveBeside() {
+            return active() && ownOpen.load(std::memory_order_acquire) && !hasButtons() &&
+                   !dragging.load(std::memory_order_acquire) && anyOtherOpen();
         }
 
         // Каждый проход фонового потока. true — окно пора прятать.
@@ -14770,7 +14860,6 @@ namespace tsl {
             HidHomeButtonState state{};
             const bool known = hidGetHomeButtonStates(&state, 1) != 0;
             const bool ownDown = known && (state.buttons & 1) != 0;
-            if (known) homeHoldKnown = true;
             if (ownDown) {
                 homeHoldOwnDown = true;
                 homeStateWorks = true;
@@ -14781,11 +14870,11 @@ namespace tsl {
                 homeAppletWorks = true;
             }
             const u64 held = nowNs - homeHoldStartNs;
-            // Событие пришло, а кнопка так и не нажата: это отпускание (после долгого нажатия, когда окно осталось у меню
-            // HOME) или чужой запуск — каждый оверлей при старте включает своё состояние HOME, и hid будит событие HOME у
-            // всех. Своё состояние читается — ему и верим: окно не трогаем.
-            if (!homeHoldOwnDown && !homeHoldAppletDown && held >= HomeStateWaitNs &&
-                (homeStateWorks || homeAppletWorks || homeHoldKnown)) {
+            // Событие пришло, а кнопка так и не нажата — по своему состоянию, которое уже показывало нажатия: это отпускание
+            // после долгого нажатия (окно осталось у меню HOME). Чужие запуски отсеяны меткой (homeEvent). Состояние, которое
+            // читается, но нажатий ни разу не показало (у второго загрузчика), — не довод: короткий HOME прятал бы не окно,
+            // а фокус — в меню позади оверлея.
+            if (!homeHoldOwnDown && !homeHoldAppletDown && held >= HomeStateWaitNs && homeStateWorks) {
                 log("home: event without a press (a release or another overlay starting), window stays");
                 homeHoldStartNs = 0;
                 return false;
@@ -16360,7 +16449,10 @@ namespace tsl {
             // Окна на одном экране: свои файлы от прошлого запуска — прочь; оверлею — своё состояние кнопки HOME (по нему
             // окно ждёт исхода нажатия HOME), апплет его включает сам.
             dock::startup();
-            if (!overlayAppletMode) dock::log("home state: activate rc=0x%x", static_cast<unsigned>(hidsysActivateHomeButton()));
+            if (!overlayAppletMode) {
+                dock::announceHomeActivate();
+                dock::log("home state: activate rc=0x%x", static_cast<unsigned>(hidsysActivateHomeButton()));
+            }
             
             // Clear any stale input from both controllers
             padUpdate(&pad_p1);
@@ -17399,6 +17491,7 @@ namespace tsl {
                                 // buttons stay silent while touch still works.
                                 hidSetSupportedNpadIdType(id_list, 2);
                                 padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt | HidNpadStyleTag_NpadGc);
+                                dock::announceHomeActivate();
                             #if IS_OVERLAY_APPLET_DIRECTIVE
                                 hidsysActivateHomeButton();
                                 hidsysActivateCaptureButton();
@@ -18413,6 +18506,19 @@ namespace tsl {
                             }
                             shData.keysDownPending = 0;
                         }
+                    #if !IS_STATUS_MONITOR_DIRECTIVE
+                        // Окно без кнопок, пока рядом открыто другое, — около 20 кадров в секунду: ядро 3 одно на все окна,
+                        // а смотрят и жмут в соседнее. Палец на экране — следующий кадр сразу.
+                        if (dock::inactiveBeside() && !overlay->fadeAnimationPlaying()) {
+                            for (int slice = 0; slice < 4; ++slice) {
+                                {
+                                    std::scoped_lock lock(shData.dataMutex);
+                                    if (shData.touchState.count > 0) break;
+                                }
+                                svcSleepThread(8'000'000ULL);
+                            }
+                        }
+                    #endif
                         #if IS_LAUNCHER_DIRECTIVE
                         if (shouldFireEvent) {
                             shouldFireEvent = false;
