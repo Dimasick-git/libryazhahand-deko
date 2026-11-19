@@ -14029,6 +14029,16 @@ namespace tsl {
         // Файл не открылся, потому что его нет (а не потому, что сосед держит его открытым).
         inline bool fileMissing() { return errno == ENOENT; }
 
+        // Есть ли файл — без открытия: stat из libnx открывает файл ради размера, и пока он открыт, сосед не может его ни
+        // записать, ни стереть (так запрос второму загрузчику не стёрся, и оверлей поднялся справа дважды).
+        inline bool fileExists(const char* path) {
+            FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc");
+            if (!fs) return ult::isFile(path);
+            if (std::strncmp(path, "sdmc:", 5) == 0) path += 5;
+            FsDirEntryType type{};
+            return R_SUCCEEDED(fsFsGetEntryType(fs, path, &type)) && type == FsDirEntryType_File;
+        }
+
         inline constexpr const char* FlagsDir          = "sdmc:/config/ryazhahand/flags/";
         inline constexpr const char* OverlayWindowPath = "sdmc:/config/ryazhahand/flags/OVERLAY_WINDOW.flag";
         inline constexpr const char* PanelWindowPath   = "sdmc:/config/ryazhahand/flags/SYS_QUICK_PANEL.flag";
@@ -14298,31 +14308,35 @@ namespace tsl {
             }
             if (lastReadNs != 0 && nowNs - lastReadNs < (docked() ? DockedReadIntervalNs : ReadIntervalNs)) return 0;
             lastReadNs = nowNs;
-            bool wasOpen[OtherCount], wasButtons[OtherCount];
-            u64 wasSerial[OtherCount];
-            for (int i = 0; i < OtherCount; ++i) {
-                wasOpen[i] = others[i].open.load(std::memory_order_acquire);
-                wasSerial[i] = others[i].serial.load(std::memory_order_acquire);
-                wasButtons[i] = others[i].buttons.load(std::memory_order_acquire);
-            }
+            // Переходы соседей — относительно того, что видел прошлый проход, а не того, что лежит в others[]: others[]
+            // перечитывают и ожидание HOME, и показ окна, и requestForeground, и открытие меню HOME поверх окна так
+            // «съедалось» — кнопки оставались у обоих окон, и A по плитке меню HOME жалось ещё и в окне слева.
+            static bool wasOpen[OtherCount] = {}, wasButtons[OtherCount] = {};
+            static u64 wasSerial[OtherCount] = {};
             readOther();
             u32 events = 0;
             bool anyOpen = false, anyWasOpen = false, handedBack = false;
             const u64 mine = ownSerial.load(std::memory_order_acquire);
             for (int i = 0; i < OtherCount; ++i) {
                 anyWasOpen = anyWasOpen || wasOpen[i];
-                if (others[i].open.load(std::memory_order_acquire)) {
+                const bool nowOpen = others[i].open.load(std::memory_order_acquire);
+                const u64 serial = others[i].serial.load(std::memory_order_acquire);
+                const bool lastOpen = wasOpen[i], lastButtons = wasButtons[i];
+                const u64 lastSerial = wasSerial[i];
+                wasOpen[i] = nowOpen;
+                wasSerial[i] = serial;
+                wasButtons[i] = others[i].buttons.load(std::memory_order_acquire);
+                if (nowOpen) {
                     anyOpen = true;
                     if (open) otherSeen.store(true, std::memory_order_release);
-                    const u64 serial = others[i].serial.load(std::memory_order_acquire);
-                    const bool fresh = !wasOpen[i] || serial != wasSerial[i];
+                    const bool fresh = !lastOpen || serial != lastSerial;
                     // Чужое окно открылось позже своего — кнопки ему. Кроме меню HOME под правым оверлеем: оно прозрачно.
                     const bool cededPanel = otherSpec(i).panel && (docked() || dockedWindowOpen());
                     if (open && fresh && serial > mine && !cededPanel) buttons.store(false, std::memory_order_release);
                     if (fresh && otherSpec(i).panel) events |= PanelOpened;
-                } else if (wasOpen[i] && otherSpec(i).panel) {
+                } else if (lastOpen && otherSpec(i).panel) {
                     events |= PanelClosed;
-                } else if (wasOpen[i] && wasButtons[i]) {
+                } else if (lastOpen && lastButtons) {
                     handedBack = true;
                 }
             }
@@ -14391,7 +14405,8 @@ namespace tsl {
             if (std::fgets(line, sizeof(line), f)) { ovlPath = line; chomp(ovlPath); }
             if (std::fgets(line, sizeof(line), f)) { args = line; chomp(args); }
             std::fclose(f);
-            std::remove(path);
+            // Стереть обязательно: не стёртый (файл в этот миг проверял сосед) запрос взяли бы ещё раз.
+            removeRetrying(path);
             return !ovlPath.empty();
         }
 
@@ -14530,7 +14545,7 @@ namespace tsl {
             }
             for (int i = 0; i < 40; ++i) {
                 svcSleepThread(50'000'000ULL);
-                if (!ult::isFile(DockRequestPath)) return true;
+                if (!fileExists(DockRequestPath)) return true;
             }
             // Запрос не взят: второй загрузчик повис на прошлом оверлее — снять и запустить заново, один раз.
             if (R_SUCCEEDED(pmdmntGetProcessId(&pid, DockLoaderId)) && pid != 0) {
@@ -14546,7 +14561,7 @@ namespace tsl {
                 if (R_SUCCEEDED(rc)) {
                     for (int i = 0; i < 40; ++i) {
                         svcSleepThread(50'000'000ULL);
-                        if (!ult::isFile(DockRequestPath)) return true;
+                        if (!fileExists(DockRequestPath)) return true;
                     }
                 }
             }
@@ -14704,7 +14719,7 @@ namespace tsl {
             static u64 lastRequestNs = 0;
             if (nowNs - lastRequestNs < 100'000'000ULL) return 0;
             lastRequestNs = nowNs;
-            return (ult::isFile(DockRequestPath) || ult::isFile(DockClosePath)) ? 2 : 0;
+            return (fileExists(DockRequestPath) || fileExists(DockClosePath)) ? 2 : 0;
         }
 
         // Открыто ли правое окно (для левого оверлея и апплета; правому — false).

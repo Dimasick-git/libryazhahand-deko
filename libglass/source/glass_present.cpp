@@ -31,6 +31,7 @@ extern u16 DefaultFramebufferHeight;
 
 extern "C" u32 __nx_nv_transfermem_size;
 extern "C" u32 __nx_nv_service_type;
+extern "C" void ryzAfterAppExit(void);   // glass_heap.cpp: прибавка сверх кучи — обратно системе, если запас пуст
 
 namespace ryz::glass {
 namespace {
@@ -500,17 +501,21 @@ void log(const char* fmt, ...) {
     mutexUnlock(&g_logMutex);
 }
 
+// Свободно в системном пуле памяти, байт.
+u64 systemPoolFree() {
+    u64 total = 0, used = 0;
+    svcGetSystemInfo(&total, 0, INVALID_HANDLE, 2);
+    svcGetSystemInfo(&used, 1, INVALID_HANDLE, 2);
+    return total > used ? total - used : 0;
+}
+
 void configure() {
     g_t0 = armGetSystemTick();
-    // Оверлей в меню HOME (второй загрузчик 0x420000000007E51C) — без стекла: видеопамять на второй процесс не тратим.
-    {
-        u64 programId = 0;
-        if (R_SUCCEEDED(svcGetInfo(&programId, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) && programId == 0x420000000007E51CULL) {
-            g_enabled.store(false, std::memory_order_relaxed);
-            log("overlay in the HOME menu: no GPU blur");
-            return;
-        }
-    }
+    // Оверлей в меню HOME — второй загрузчик 0x420000000007E51C. В пуле апплетов (как первый) стекло у него своё; если он
+    // в системном пуле (старый загрузчик), память под стекло брать оттуда нельзя: сну нужно 6 МБ свободных там.
+    u64 programId = 0;
+    const bool homeMenu = R_SUCCEEDED(svcGetInfo(&programId, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) &&
+                          programId == 0x420000000007E51CULL;
     if (FILE* f = std::fopen(OffPath, "r")) {
         std::fclose(f);
         return;
@@ -528,10 +533,21 @@ void configure() {
 #endif
     const u32 width = ult::DefaultFramebufferWidth ? ult::DefaultFramebufferWidth : 448;
     const u32 height = ult::DefaultFramebufferHeight ? ult::DefaultFramebufferHeight : 720;
+    const u64 systemFreeBefore = systemPoolFree();
     const std::size_t extra = heap::reserve(gpuBytesFor(width, height));
     if (!extra) {
         log("no memory beyond the overlay heap (%s): frames via libnx", heap::reserveStory());
         return;
+    }
+    if (homeMenu) {
+        const u64 systemFreeAfter = systemPoolFree();
+        if (systemFreeBefore > systemFreeAfter + extra / 2) {
+            ryzAfterAppExit();   // запас ещё пуст: прибавка — обратно системе
+            g_enabled.store(false, std::memory_order_relaxed);
+            log("overlay in the HOME menu, loader in the system pool: no GPU blur (sleep needs that memory)");
+            return;
+        }
+        log("overlay in the HOME menu: GPU blur, %llu KB from the applet pool", (unsigned long long)(extra / 1024));
     }
     g_defaultTransferMemory = __nx_nv_transfermem_size;
     __nx_nv_transfermem_size = TransferMemoryBytes;
