@@ -64,6 +64,8 @@ constexpr u32 CaptureCommandBytes = 0x4000;         // список захват
 
 u64 g_t0 = 0;
 u64 g_prepareMs = 0;
+u32 g_firstPrepareWaitMs = 0;    // первый кадр процесса ждал подготовку видеочипа, мс (журнал окон)
+u32 g_firstBackdropWaitMs = 0;   // первый кадр через видеочип ждал буфер дисплея, мс
 u32 g_defaultTransferMemory = 0;
 std::atomic<bool> g_enabled{true};   // переключатель «Размытие GPU»: выключено на лету — кадры без стекла
 float g_layerRect[4] = { 0.0f, 0.0f, 1.0f / 1280.0f, 1.0f / 720.0f };
@@ -594,8 +596,9 @@ extern "C" void ryzGpuStart(NWindow*, u32 width, u32 height, const float layerRe
     g_job.height = height;
     for (unsigned i = 0; i < 4; ++i) g_layerRect[i] = layerRect[i];
     g_job.startTick = armGetSystemTick();
-    // Приоритет ниже интерфейса: подготовка не должна отнимать у Tesla кадры.
-    if (R_FAILED(threadCreate(&g_job.thread, initThread, nullptr, nullptr, 0x8000, 0x3b, -2)) ||
+    // Приоритет — как у фоновых потоков Tesla: первый кадр всё равно ждёт подготовку, а с низким приоритетом её
+    // откладывал любой занятый поток на ядре 3 (оверлей с другой стороны, панель меню HOME).
+    if (R_FAILED(threadCreate(&g_job.thread, initThread, nullptr, nullptr, 0x8000, 0x2c, -2)) ||
         R_FAILED(threadStart(&g_job.thread))) {
         log("prepare thread failed: frames via libnx");
         return;
@@ -618,9 +621,11 @@ extern "C" bool ryzGpuReady(void) {
     static bool first = true;
     if (first) {
         first = false;
+        const u64 holdStart = armGetSystemTick();
         while (g_job.started && g_job.result.load(std::memory_order_acquire) == 0 &&
                armTicksToNs(armGetSystemTick() - g_job.startTick) < HoldPrepareNs)
             svcSleepThread(2'000'000);
+        g_firstPrepareWaitMs = u32(armTicksToNs(armGetSystemTick() - holdStart) / 1'000'000);
     }
     // Сначала итог подготовки (acquire), потом её время: g_prepareMs записан до result.
     if (g_job.attached || g_job.failed || g_job.result.load(std::memory_order_acquire) != 1) return false;
@@ -678,6 +683,7 @@ extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
         const u64 holdStart = armGetSystemTick();
         while (!backdrop::latest(g.frame) && armTicksToNs(armGetSystemTick() - holdStart) < HoldBackdropNs)
             svcSleepThread(2'000'000);
+        g_firstBackdropWaitMs = u32(armTicksToNs(armGetSystemTick() - holdStart) / 1'000'000);
     }
     backdrop::Frame candidate;
     g.captureThisFrame = g.blurOn && backdrop::latest(candidate) && backdrop::refresh(candidate) &&
@@ -761,6 +767,13 @@ extern "C" void ryzGpuEnd(void) {
     if (g.frames == 600 || g.frames == 3600)
         log("glass: %u frames: live backdrop %u, last blur kept %u, waited for the frame start %u (max %u us)", g.frames,
             g.liveFrames, g.keptFrames, g.scanWaits, g.scanWaitMaxUs);
+}
+
+// Журнал окон, первый кадр после показа: сколько ждали видеочип и буфер дисплея; отдаётся один раз.
+extern "C" void ryzGlassFirstFrameWaits(u32* prepareMs, u32* backdropMs) {
+    *prepareMs = g_firstPrepareWaitMs;
+    *backdropMs = g_firstBackdropWaitMs;
+    g_firstPrepareWaitMs = g_firstBackdropWaitMs = 0;
 }
 
 // Зовётся из __appExit до fsdevUnmountAll: дальше журнал на карту не пишется.

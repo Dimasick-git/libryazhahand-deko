@@ -382,6 +382,10 @@ extern "C" {
     void ryzGpuEnd(void) __attribute__((weak));
     void ryzGpuExit(void) __attribute__((weak));
     void ryzGlassLogQuiet(void) __attribute__((weak));
+    // Сколько первый кадр процесса ждал видеочип и буфер дисплея, мс; отдаёт один раз — для журнала окон.
+    void ryzGlassFirstFrameWaits(u32* prepareMs, u32* backdropMs) __attribute__((weak));
+    // libryazha (haptics.cpp): стили контроллеров, сколько вибраций ушло и ответ hid на последнюю — для журнала окон.
+    void ryzHapticsState(u32* handheldStyle, u32* player1Style, u32* sends, Result* lastRc) __attribute__((weak));
     // Конец __appExit: память, взятая сверх кучи оверлея, — обратно системе.
     void ryzAfterAppExit(void) __attribute__((weak));
     // Стекло на лету (переключатель «Размытие GPU» в меню; ключ glass_blur в config/ryazhahand/config.ini): выключено —
@@ -1208,6 +1212,101 @@ namespace tsl {
     template<typename TOverlay, impl::LaunchFlags launchFlags = impl::LaunchFlags::CloseOnExit>
     int loop(int argc, char** argv);
 
+    // Журналы (при debug.flag) копятся в памяти, на карту их пишет свой поток раз в 50 мс. Запись строки на карту — от
+    // миллисекунд до десятков: в главном потоке она откладывала показ окна и кадры, в потоке кнопок — опрос кнопок.
+    namespace logq {
+        struct Line {
+            const char* path;
+            char text[200];
+        };
+        inline constexpr u32 Capacity = 32;
+        inline Line lines[Capacity];
+        inline Line batch[Capacity];
+        inline u32 head = 0, count = 0, dropped = 0;
+        inline Mutex mutex;
+        inline Mutex flushMutex;
+        inline LEvent wake;
+        inline std::atomic<bool> pending{false};
+        inline std::atomic<bool> stopping{false};
+        inline std::atomic<int> state{0};   // 0 — потока нет, 1 — пишет он, 2 — потока нет и не будет: пишет добавивший
+        inline Thread thread;
+
+        // Накопленное — на карту по порядку; подряд идущие строки одного файла — одним открытием.
+        inline void flush() {
+            if (!pending.load(std::memory_order_acquire)) return;
+            mutexLock(&flushMutex);
+            mutexLock(&mutex);
+            const u32 n = count, lost = dropped;
+            for (u32 i = 0; i < n; ++i) batch[i] = lines[(head + i) % Capacity];
+            head = (head + n) % Capacity;
+            count = 0;
+            dropped = 0;
+            pending.store(false, std::memory_order_release);
+            mutexUnlock(&mutex);
+            for (u32 i = 0; i < n;) {
+                const char* path = batch[i].path;
+                FILE* f = std::fopen(path, "a");
+                if (f && lost && i == 0) std::fprintf(f, "[log] %u lines lost: the queue was full\n", static_cast<unsigned>(lost));
+                u32 j = i;
+                for (; j < n && batch[j].path == path; ++j)
+                    if (f) std::fputs(batch[j].text, f);
+                if (f) std::fclose(f);
+                i = j;
+            }
+            mutexUnlock(&flushMutex);
+        }
+
+        inline void run(void*) {
+            while (!stopping.load(std::memory_order_acquire)) {
+                flush();
+                leventWait(&wake, 50'000'000ULL);
+            }
+        }
+
+        // Строка (без перевода строки) — в очередь файла path. Поток журнала поднимается на первой строке.
+        inline void push(const char* path, const char* text) {
+            int expected = 0;
+            if (state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+                leventInit(&wake, false, true);
+                Result rc = threadCreate(&thread, run, nullptr, nullptr, 0x2000, 0x3b, -2);
+                if (R_SUCCEEDED(rc)) {
+                    rc = threadStart(&thread);
+                    if (R_FAILED(rc)) threadClose(&thread);
+                }
+                if (R_FAILED(rc)) state.store(2, std::memory_order_release);
+            }
+            mutexLock(&mutex);
+            if (count == Capacity) {
+                head = (head + 1) % Capacity;
+                --count;
+                ++dropped;
+            }
+            Line& line = lines[(head + count) % Capacity];
+            line.path = path;
+            size_t len = std::strlen(text);
+            if (len > sizeof(line.text) - 2) len = sizeof(line.text) - 2;
+            std::memcpy(line.text, text, len);
+            line.text[len] = '\n';
+            line.text[len + 1] = '\0';
+            ++count;
+            pending.store(true, std::memory_order_release);
+            mutexUnlock(&mutex);
+            if (state.load(std::memory_order_acquire) == 2) flush();
+        }
+
+        // Выход оверлея: поток журнала уходит раньше, чем загрузчик снимет код оверлея; остаток — на карту, дальше —
+        // сразу (после отмонтирования карты fopen просто не откроет).
+        inline void stop() {
+            if (state.exchange(2, std::memory_order_acq_rel) == 1) {
+                stopping.store(true, std::memory_order_release);
+                leventSignal(&wake);
+                threadWaitForExit(&thread);
+                threadClose(&thread);
+            }
+            flush();
+        }
+    }
+
 #if IS_OVERLAY_APPLET_DIRECTIVE
     /// Built as the system overlay applet (overlayDisp replacement): shown by am
     /// button messages instead of key combos, and never polls the shared
@@ -1285,10 +1384,10 @@ namespace tsl {
 
     inline void overlayAppletLog(const char* step, Result rc) {
         if (!overlayAppletLogEnabled()) return;
-        if (FILE* f = fopen(TSL_OVERLAY_APPLET_LOG_PATH, "a")) {
-            fprintf(f, "screen %-8s 0x%X\n", step, rc);
-            fclose(f);
-        }
+        char text[64];
+        std::snprintf(text, sizeof(text), "[%010llu] screen %-8s 0x%X",
+                      static_cast<unsigned long long>(armTicksToNs(armGetSystemTick()) / 1000000ULL), step, rc);
+        logq::push(TSL_OVERLAY_APPLET_LOG_PATH, text);
     }
 
     // Screen setup still has to succeed, but each step is logged first.
@@ -13925,15 +14024,16 @@ namespace tsl {
             const char* path = overlayAppletMode   ? "sdmc:/config/sys-quick/dock.log"
                              : overlayDockedMode() ? "sdmc:/config/ryazhahand/dock-home.log"
                                                    : "sdmc:/config/ryazhahand/dock.log";
-            FILE* f = std::fopen(path, "a");
-            if (!f) return;
-            std::fprintf(f, "[%010llu] ", static_cast<unsigned long long>(armTicksToNs(armGetSystemTick()) / 1000000ULL));
+            // В очередь журнала (logq): на карту строку пишет его поток, а не тот, что сейчас рисует или ждёт кнопку.
+            char text[200];
+            int n = std::snprintf(text, sizeof(text), "[%010llu] ",
+                                  static_cast<unsigned long long>(armTicksToNs(armGetSystemTick()) / 1000000ULL));
+            if (n < 0) n = 0;
             va_list args;
             va_start(args, fmt);
-            std::vfprintf(f, fmt, args);
+            std::vsnprintf(text + n, sizeof(text) - n, fmt, args);
             va_end(args);
-            std::fputc('\n', f);
-            std::fclose(f);
+            logq::push(path, text);
         }
 
         // Оверлей поднят вторым загрузчиком — живёт в меню HOME.
@@ -14020,6 +14120,12 @@ namespace tsl {
         // буферы не возвращаются, и отрисовка стоит — видно по журналу.
         inline u64 shownAtTick = 0;
         inline u32 framesSinceShow = 0;
+        // Первый кадр после показа (главный поток): начало кадра (со стеклом — ожидание видеочипа), отрисовка, вывод.
+        inline u64 frameMarks[3] = { 0, 0, 0 };
+
+        inline void frameMark(int at) {
+            if (framesSinceShow == 0 && ownOpen.load(std::memory_order_relaxed)) frameMarks[at] = armGetSystemTick();
+        }
 
         // Главный поток: окно показали, сдвинули или спрятали.
         inline void publish(bool open) {
@@ -14044,9 +14150,20 @@ namespace tsl {
         inline void frameDone() {
             if (!active() || !ownOpen.load(std::memory_order_acquire)) return;
             const u32 n = ++framesSinceShow;
-            if (n == 1 || n == 30)
-                log("frame %u after show: %llu ms", static_cast<unsigned>(n),
-                    static_cast<unsigned long long>(armTicksToNs(armGetSystemTick() - shownAtTick) / 1000000ULL));
+            if (n != 1 && n != 30) return;
+            const u64 now = armGetSystemTick();
+            auto ms = [](u64 from, u64 to) {
+                return static_cast<unsigned>(from != 0 && to > from ? armTicksToNs(to - from) / 1000000ULL : 0);
+            };
+            if (n == 30) {
+                log("frame 30 after show: %u ms", ms(shownAtTick, now));
+                return;
+            }
+            u32 prepareMs = 0, backdropMs = 0;
+            if (ryzGlassFirstFrameWaits) ryzGlassFirstFrameWaits(&prepareMs, &backdropMs);
+            log("frame 1 after show: %u ms (frame start %u, draw %u, output %u; glass waited for the GPU %u, the display "
+                "buffer %u)", ms(shownAtTick, now), ms(frameMarks[0], frameMarks[1]), ms(frameMarks[1], frameMarks[2]),
+                ms(frameMarks[2], now), static_cast<unsigned>(prepareMs), static_cast<unsigned>(backdropMs));
         }
 
         inline void prepareFlagsDir() {
@@ -14541,8 +14658,9 @@ namespace tsl {
                     return 1;
                 }
             }
+            // Раз в 100 мс: меню HOME ждёт его ухода, чтобы показаться (у дисплея одно окно на правую сторону).
             static u64 lastRequestNs = 0;
-            if (nowNs - lastRequestNs < 300'000'000ULL) return 0;
+            if (nowNs - lastRequestNs < 100'000'000ULL) return 0;
             lastRequestNs = nowNs;
             return (ult::isFile(DockRequestPath) || ult::isFile(DockClosePath)) ? 2 : 0;
         }
@@ -14928,7 +15046,8 @@ namespace tsl {
         
         bool m_fadeInAnimationPlaying = false, m_fadeOutAnimationPlaying = false;
         u8 m_animationCounter = 0;
-        static constexpr int MAX_ANIMATION_COUNTER = 5; // Define the maximum animation counter value
+        // Затухание — 3 кадра (было 5): окно видно уже со второго кадра, кнопки берёт раньше.
+        static constexpr int MAX_ANIMATION_COUNTER = 3;
 
         bool m_shouldHide = false;
         bool m_shouldClose = false;
@@ -15061,8 +15180,10 @@ namespace tsl {
             static std::atomic<bool> notificationCacheNeedsClearing{false};
 
             auto& renderer = gfx::Renderer::get();
+            dock::frameMark(0);
             renderer.startFrame();
-        
+            dock::frameMark(1);
+
             // Handle main UI rendering
             if (!promptOnly) {
 
@@ -15125,6 +15246,7 @@ namespace tsl {
                 }
             }
         
+            dock::frameMark(2);
             renderer.endFrame();
             dock::frameDone();
         }
@@ -17499,6 +17621,19 @@ namespace tsl {
                     } else if (triggerRumbleClick.exchange(false, std::memory_order_acq_rel)) {
                         ult::rumbleClickStandalone();
                     }
+                    // Первая вибрация процесса — в журнал окон: кому ушла и что ответил hid.
+                    static bool hapticsLogged = false;
+                    if (!hapticsLogged && ryzHapticsState) {
+                        u32 handheld = 0, player1 = 0, sends = 0;
+                        Result rc = 0;
+                        ryzHapticsState(&handheld, &player1, &sends, &rc);
+                        if (sends != 0) {
+                            hapticsLogged = true;
+                            dock::log("haptics: first pulse rc=0x%x, handheld style 0x%x, player 1 style 0x%x (sent as the "
+                                      "system, aruid 0)", static_cast<unsigned>(rc), static_cast<unsigned>(handheld),
+                                      static_cast<unsigned>(player1));
+                        }
+                    }
                 }
 
                 // Break only after triggers are drained — never mid-sequence.
@@ -17737,6 +17872,8 @@ namespace tsl {
     template<typename TOverlay, impl::LaunchFlags launchFlags>
     static inline int loop(int argc, char** argv) {
         static_assert(std::is_base_of_v<tsl::Overlay, TOverlay>, "tsl::loop expects a type derived from tsl::Overlay");
+        // Запуск по частям — в журнал окон (настройки, файлы окон, службы, экран, меню).
+        const u64 loopStartTick = armGetSystemTick();
 
         // Стекло: запас памяти видеочипа и nvdrv — до первого nvInitialize (framebufferCreate в Renderer::init).
         if (ryzGpuConfigure)
@@ -17960,18 +18097,22 @@ namespace tsl {
 
         // Parse Tesla settings
         impl::parseOverlaySettings();
+        const u64 settingsTick = armGetSystemTick();
 
         // Окна на одном экране: какой оверлей в этом загрузчике; тот же самый во втором (меню HOME) — закрыть там, его
         // службы бывают на одну сессию, и этот экземпляр повис бы на них.
         dock::publishRunning();
         dock::freeSameInSecond();
         dock::waitSameInFirst();
+        const u64 windowFilesTick = armGetSystemTick();
 
         // Initialize overlay services & screen
         tsl::hlp::doWithSmSession([&overlay]{
             overlay->initServices();
         });
+        const u64 servicesTick = armGetSystemTick();
         overlay->initScreen();
+        const u64 screenTick = armGetSystemTick();
 
         ueventCreate(&shData.comboEvent, false);
 
@@ -18087,6 +18228,14 @@ namespace tsl {
 
         overlay->changeTo(overlay->loadInitialGui());
         overlay->disableNextAnimation();
+        {
+            auto ms = [](u64 from, u64 to) { return static_cast<unsigned>(armTicksToNs(to - from) / 1000000ULL); };
+            const u64 menuTick = armGetSystemTick();
+            dock::log("start: menu ready %u ms after the start (settings %u, window files %u, services %u, screen %u, "
+                      "menu %u)", ms(loopStartTick, menuTick), ms(loopStartTick, settingsTick),
+                      ms(settingsTick, windowFilesTick), ms(windowFilesTick, servicesTick), ms(servicesTick, screenTick),
+                      ms(screenTick, menuTick));
+        }
         
         {
             s32 index = -1;
@@ -18232,8 +18381,11 @@ namespace tsl {
                     overlayAppletLog("show", 0);
                     #endif
                     overlay->show();
+                    // Пустой кадр перед первым лишь откладывал показ: первый кадр окна сам заливает весь буфер фоном.
+                #if IS_STATUS_MONITOR_DIRECTIVE
                     if (!comboBreakout && !(notification && notification->isActive()))
                         overlay->clearScreen();
+                #endif
 
                     {
                         std::scoped_lock lock(shData.dataMutex);
@@ -18453,13 +18605,21 @@ extern "C" {
         while (!tsl::overlayAppletExitRequested.load(std::memory_order_acquire)) {
             u32 message = 0;
             while (R_SUCCEEDED(appletGetMessage(&message))) {
-                if (logged < 64) { overlayAppletBootLog("msg", message); ++logged; }
                 const bool button = message == 20 || message == 21 || message == 23 || message == 92 || message == 93;
                 if (button) {
                     if (message != 21 || tsl::overlayAppletClaimLongHome())
                         tsl::overlayAppletPendingMessages.fetch_or(tsl::overlayAppletMessageBit(message), std::memory_order_acq_rel);
                 } else if (!appletProcessMessage(message)) {
                     tsl::overlayAppletExitRequested.store(true, std::memory_order_release);
+                }
+                // В журнал — после кнопки и через очередь: запись на карту не откладывает показ панели.
+                if (logged < 64 && tsl::overlayAppletLogEnabled()) {
+                    char text[48];
+                    std::snprintf(text, sizeof(text), "[%010llu] msg %u",
+                                  static_cast<unsigned long long>(armTicksToNs(armGetSystemTick()) / 1000000ULL),
+                                  static_cast<unsigned>(message));
+                    tsl::logq::push(TSL_OVERLAY_APPLET_LOG_PATH, text);
+                    ++logged;
                 }
             }
             svcSleepThread(10'000'000ULL);
@@ -18582,6 +18742,7 @@ extern "C" {
 
         spsmExit();
         splExit();
+        tsl::logq::stop();   // поток журнала уходит до отмонтирования карты и до того, как загрузчик снимет код оверлея
         if (ryzGlassLogQuiet)
             ryzGlassLogQuiet();   // фоновые потоки стекла больше не пишут на карту — её сейчас отмонтируют
         fsdevUnmountAll();

@@ -60,16 +60,39 @@ namespace ult {
         return cachedHandheldStyle ? handheldHapticsPreset : defaultHapticsPreset;
     }
 
+    static u32 vibrationSends = 0;
+    static Result lastVibrationRc = 0;
+
+    // Вибрация уходит от имени системы (aruid 0), как у оверлеев в загрузчике: они не апплеты, aruid у них 0 и так.
+    // Апплету (sys-quick — overlayDisp 0x100C) hid вибрацию от его aruid не исполняет: тот не в фокусе, команда молча
+    // пропадает (hidSendVibrationValues шлёт aruid процесса).
+    static inline Result sendVibrationValuesAsSystem(const HidVibrationDeviceHandle* handles,
+                                                     const HidVibrationValue* values, s32 count) {
+        const u64 aruid = 0;
+        return serviceDispatchIn(hidGetServiceSession(), 206, aruid,
+            .buffer_attrs = {
+                SfBufferAttr_HipcPointer | SfBufferAttr_In,
+                SfBufferAttr_HipcPointer | SfBufferAttr_In,
+            },
+            .buffers = {
+                { handles, count * sizeof(HidVibrationDeviceHandle) },
+                { values, count * sizeof(HidVibrationValue) },
+            },
+        );
+    }
+
     static inline void sendVibration(const HidVibrationValue* value) {
         if (cachedPlayer1Style) {
             const HidVibrationDeviceHandle handles[2] = { vibPlayer1Left, vibPlayer1Right };
             const HidVibrationValue values[2] = { *value, *value };
-            hidSendVibrationValues(handles, values, 2);
+            lastVibrationRc = sendVibrationValuesAsSystem(handles, values, 2);
+            ++vibrationSends;
         }
         else if (cachedHandheldStyle) {
             const HidVibrationDeviceHandle handles[2] = { vibHandheldLeft, vibHandheldRight };
             const HidVibrationValue values[2] = { *value, *value };
-            hidSendVibrationValues(handles, values, 2);
+            lastVibrationRc = sendVibrationValuesAsSystem(handles, values, 2);
+            ++vibrationSends;
         }
     }
 
@@ -150,4 +173,12 @@ namespace ult {
 
         sendVibration(&vibrationStop);
     }
+}
+
+// Для журнала окон (tesla.hpp, слабая ссылка): стили контроллеров, сколько вибраций ушло, ответ hid на последнюю.
+extern "C" void ryzHapticsState(u32* handheldStyle, u32* player1Style, u32* sends, Result* lastRc) {
+    *handheldStyle = ult::cachedHandheldStyle;
+    *player1Style  = ult::cachedPlayer1Style;
+    *sends         = ult::vibrationSends;
+    *lastRc        = ult::lastVibrationRc;
 }
