@@ -14476,8 +14476,27 @@ namespace tsl {
             }
         }
 
+        // Стереть и тогда, когда оверлей сам отмонтировал «sdmc» (FPSLocker в exitServices): своим подключением к карте.
+        // Иначе файл первого загрузчика оставался, а его процесс жив — оверлей числился открытым слева: плитка его не
+        // открывала («already open on the left»), а тот же оверлей справа ждал его ухода до 3 с.
+        inline void removeEvenUnmounted(const char* path) {
+            if (fsdevGetDeviceFileSystem("sdmc")) {
+                removeRetrying(path);
+                return;
+            }
+            FsFileSystem fs;
+            if (R_FAILED(fsOpenSdCardFileSystem(&fs))) return;
+            const char* fsPath = std::strncmp(path, "sdmc:", 5) == 0 ? path + 5 : path;
+            for (int i = 0; i < 20; ++i) {
+                const Result rc = fsFsDeleteFile(&fs, fsPath);
+                if (R_SUCCEEDED(rc) || rc == 0x202) break;   // 0x202 — файла нет
+                svcSleepThread(10'000'000ULL);
+            }
+            fsFsClose(&fs);
+        }
+
         inline void clearRunning() {
-            if (!overlayAppletMode) removeRetrying(runningPath());
+            if (!overlayAppletMode) removeEvenUnmounted(runningPath());
         }
 
         // Второй загрузчик повис (оверлей застрял на запуске) — снять его.
