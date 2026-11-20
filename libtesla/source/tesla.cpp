@@ -864,7 +864,7 @@ namespace impl {
         ult::useStickNavigation     = getBool("stick_navigation",     true);
         ult::useSwipeToOpen         = getBool("swipe_to_open",        true);
         ult::useOpaqueScreenshots   = getBool("opaque_screenshots",   true);
-        tsl::shake::setLevel(ult::stoi(getStr("shake_balls", "0")));   // «Шарики в фоне», 0 — выключено
+        tsl::water::setLevel(ult::stoi(getStr("water_level", "0")));   // «Вода в фоне», 0 — выключено
     
         // max_notifications — default to 3 so it's always clamped correctly
         {
