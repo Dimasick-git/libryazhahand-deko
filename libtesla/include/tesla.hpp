@@ -65,6 +65,7 @@
 
 #include <cerrno>
 #include <ryz.hpp>
+#include <log_flag.hpp>
 #include <switch.h>
 #include <arm_neon.h>
 
@@ -1212,7 +1213,7 @@ namespace tsl {
     template<typename TOverlay, impl::LaunchFlags launchFlags = impl::LaunchFlags::CloseOnExit>
     int loop(int argc, char** argv);
 
-    // Журналы (при debug.flag) копятся в памяти, на карту их пишет свой поток раз в 50 мс. Запись строки на карту — от
+    // Журналы (при config/ryazhahand/log.flag) копятся в памяти, на карту их пишет свой поток раз в 50 мс. Запись строки на карту — от
     // миллисекунд до десятков: в главном потоке она откладывала показ окна и кадры, в потоке кнопок — опрос кнопок.
     namespace logq {
         struct Line {
@@ -1407,14 +1408,9 @@ namespace tsl {
     #define TSL_OVERLAY_APPLET_DEBUG_FLAG "sdmc:/config/sys-quick/debug.flag"
     #endif
 
-    /// The log is written only while the debug flag file exists on the SD card.
+    /// The log is written only while config/ryazhahand/log.flag exists on the SD card (one switch for every log).
     inline bool overlayAppletLogEnabled() {
-        static int state = -1;
-        if (state < 0) {
-            struct stat st;
-            state = stat(TSL_OVERLAY_APPLET_DEBUG_FLAG, &st) == 0 ? 1 : 0;
-        }
-        return state == 1;
+        return ult::logFlagEnabled();
     }
 
     inline void overlayAppletLog(const char* step, Result rc) {
@@ -3946,6 +3942,54 @@ namespace tsl {
                 return yPart + ((px >> 5u) << 12u) + ((px & 16u) << 3u) + ((px & 8u) << 1u) + (px & 7u);
             }
 
+            // Сглаженный круг поверх того, что уже нарисовано (смешивание по альфе, как у полупрозрачных прямоугольников):
+            // середина строки — заливкой NEON, края — по доле пикселя внутри круга. Шарики фона (tsl::shake).
+            inline void drawSoftCircle(const float cx, const float cy, const float r, const Color& color) {
+                if (r < 0.5f || color.a == 0) return;
+                const s32 width = static_cast<s32>(cfg::FramebufferWidth), height = static_cast<s32>(cfg::FramebufferHeight);
+                const float outer = r + 0.5f, inner = r - 0.5f;
+                const s32 y0 = std::max<s32>(0, static_cast<s32>(std::floor(cy - outer)));
+                const s32 y1 = std::min<s32>(height - 1, static_cast<s32>(std::ceil(cy + outer)));
+                if (y0 > y1) return;
+                u16* fb16 = reinterpret_cast<u16*>(this->m_currentFramebuffer);
+                Color* fb = reinterpret_cast<Color*>(fb16);
+                for (s32 y = y0; y <= y1; ++y) {
+                    const float dy = static_cast<float>(y) + 0.5f - cy;
+                    const float dy2 = dy * dy;
+                    if (dy2 >= outer * outer) continue;
+                    const float halfOuter = std::sqrt(outer * outer - dy2);
+                    const float halfInner = dy2 < inner * inner ? std::sqrt(inner * inner - dy2) : -1.0f;
+                    const s32 x0 = std::max<s32>(0, static_cast<s32>(std::floor(cx - halfOuter)));
+                    const s32 x1 = std::min<s32>(width - 1, static_cast<s32>(std::ceil(cx + halfOuter)));
+                    // Пиксели, чей центр не дальше r - 0.5 от середины, покрыты целиком.
+                    s32 in0 = 1, in1 = 0;
+                    if (halfInner >= 0.0f) {
+                        in0 = std::max(x0, static_cast<s32>(std::ceil(cx - halfInner - 0.5f)));
+                        in1 = std::min(x1, static_cast<s32>(std::floor(cx + halfInner - 0.5f)));
+                    }
+                    const u32 rowBase = blockLinearYPart(static_cast<u32>(y), offsetWidthVar);
+                    for (s32 x = x0; x <= x1; ++x) {
+                        if (x == in0 && in0 <= in1) {
+                            fillRowSpanNEON(fb16, rowBase, in0, in1 + 1, color);
+                            x = in1;
+                            continue;
+                        }
+                        const float dx = static_cast<float>(x) + 0.5f - cx;
+                        const float coverage = outer - std::sqrt(dx * dx + dy2);
+                        if (coverage <= 0.0f) continue;
+                        const u8 alpha = static_cast<u8>(static_cast<float>(color.a) * std::min(coverage, 1.0f) + 0.5f);
+                        if (!alpha) continue;
+                        const u32 off = blockLinearOffset(static_cast<u32>(x), rowBase);
+                        const Color src = fb[off];
+                        const u8 inv = static_cast<u8>(15u - alpha);
+                        fb[off] = Color(static_cast<u8>(((src.r * inv) + (color.r * alpha)) >> 4u),
+                                        static_cast<u8>(((src.g * inv) + (color.g * alpha)) >> 4u),
+                                        static_cast<u8>(((src.b * inv) + (color.b * alpha)) >> 4u),
+                                        static_cast<u8>(alpha + ((src.a * inv) >> 4u)));
+                    }
+                }
+            }
+
             template<typename Fn>
             static void dispatchRowChunks(u32 totalRows, Fn fn) {
 #ifdef RCU_SERIAL_RENDERING
@@ -6022,6 +6066,11 @@ namespace tsl {
     }
     // ──────────────────────────────────────────────────────────────────────────
 
+    // «Шарики в фоне» (tsl::shake ниже, после tsl::dock): рамки оверлея рисуют их сразу после фона.
+    namespace shake {
+        inline void frame(gfx::Renderer* renderer);
+    }
+
     namespace elm {
         
         enum class TouchEvent {
@@ -6945,6 +6994,7 @@ namespace tsl {
                     renderer->drawWallpaper();
                 else
                     renderer->fillScreen(a(defaultBackgroundColor));
+                shake::frame(renderer);   // шарики в фоне — за всем остальным
                 renderer->drawAccentEdge();
                 
                 y = 50;
@@ -7620,6 +7670,7 @@ namespace tsl {
                     renderer->drawWallpaper();
                 else
                     renderer->fillScreen(a(defaultBackgroundColor));
+                shake::frame(renderer);   // шарики в фоне — за всем остальным
                 renderer->drawAccentEdge();
                 renderer->drawRect(15, tsl::cfg::FramebufferHeight - 73, tsl::cfg::FramebufferWidth - 30, 1, a(bottomSeparatorColor));
                 
@@ -9673,11 +9724,13 @@ namespace tsl {
                     m_touched = false;
                     const bool wasHolding = m_flags.m_isTouchHolding;
                     m_flags.m_isTouchHolding = false;  // Stop tracking hold on release
-                    
+
                     if (Element::getInputMode() == InputMode::Touch) [[likely]] {
                         m_clickAnimationProgress = 0;
-                        // Only trigger normal click if we weren't in a hold
-                        if (!wasHolding) {
+                        // Нажатие — только если палец отпустили над пунктом. Перенос окна и отрыв пункта (tsl::dock)
+                        // отменяют касание отпусканием в (-1000, -1000), и раньше пункт жал клавишу по длительности
+                        // удержания: 0,5–1 с — Y (настройки оверлея), от 1 с — X (избранное).
+                        if (!wasHolding && inBounds(currX, currY)) {
                             tsl::shiftItemFocus(this);
                             return onClick(determineKeyOnTouchRelease());
                         }
@@ -14064,17 +14117,11 @@ namespace tsl {
         inline constexpr u64 DockedReadIntervalNs = 100'000'000ULL;
         inline constexpr u64 HoldToMoveNs         = 450'000'000ULL;   // подержать палец, чтобы взять окно не за шапку
 
-        // Журнал переноса и HOME — при config/sys-quick/debug.flag: оверлей пишет config/ryazhahand/dock.log (оверлей в
+        // Журнал переноса и HOME — при config/ryazhahand/log.flag: оверлей пишет config/ryazhahand/dock.log (оверлей в
         // меню HOME — dock-home.log), апплет — config/sys-quick/dock.log.
         inline void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
         inline void log(const char* fmt, ...) {
-            static int enabled = -1;
-            if (enabled < 0) {
-                FILE* flag = std::fopen("sdmc:/config/sys-quick/debug.flag", "r");
-                enabled = flag ? 1 : 0;
-                if (flag) std::fclose(flag);
-            }
-            if (!enabled) return;
+            if (!ult::logFlagEnabled()) return;
             const char* path = overlayAppletMode   ? "sdmc:/config/sys-quick/dock.log"
                              : overlayDockedMode() ? "sdmc:/config/ryazhahand/dock-home.log"
                                                    : "sdmc:/config/ryazhahand/dock.log";
@@ -14608,6 +14655,64 @@ namespace tsl {
         // плитку под пальцем над своей панелью) и берёт плитку из PIN_REQUEST.
         inline constexpr const char* PinDragPath    = "sdmc:/config/ryazhahand/flags/PIN_DRAG";
         inline constexpr const char* PinRequestPath = "sdmc:/config/ryazhahand/flags/PIN_REQUEST";
+
+        // Плитки меню HOME — config/sys-quick/tiles.ini (файл<TAB>подпись, до шести). Меню Y оверлея в Ryzhand ставит и
+        // убирает плитку прямо в файле: меню HOME для этого открывать не нужно, а sys-quick перечитывает файл, когда он
+        // меняется.
+        inline constexpr const char* TilesPath = "sdmc:/config/sys-quick/tiles.ini";
+        inline constexpr size_t MaxTiles = 6;
+
+        inline std::vector<std::pair<std::string, std::string>> readTiles() {
+            std::vector<std::pair<std::string, std::string>> tiles;
+            FILE* f = std::fopen(TilesPath, "r");
+            if (!f) return tiles;
+            char line[512];
+            while (std::fgets(line, sizeof(line), f) && tiles.size() < MaxTiles) {
+                std::string s = line;
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+                const size_t tab = s.find('\t');
+                std::string file = s.substr(0, tab);
+                std::string label = tab == std::string::npos ? file : s.substr(tab + 1);
+                if (!file.empty()) tiles.emplace_back(std::move(file), std::move(label));
+            }
+            std::fclose(f);
+            return tiles;
+        }
+
+        inline bool tilePinned(const std::string& file) {
+            for (const auto& tile : readTiles())
+                if (tile.first == file) return true;
+            return false;
+        }
+
+        // 1 — сделано, 0 — не записалось, -1 — места нет (шесть плиток).
+        inline int setTilePinned(const std::string& file, const std::string& label, bool pinned) {
+            auto tiles = readTiles();
+            auto it = std::find_if(tiles.begin(), tiles.end(), [&](const auto& tile) { return tile.first == file; });
+            if (pinned) {
+                if (it != tiles.end()) return 1;
+                if (tiles.size() >= MaxTiles) return -1;
+                tiles.emplace_back(file, label.empty() ? file : label);
+            } else {
+                if (it == tiles.end()) return 1;
+                tiles.erase(it);
+            }
+            std::string text;
+            for (const auto& tile : tiles) text += tile.first + "\t" + tile.second + "\n";
+            ult::createDirectory("sdmc:/config/sys-quick/");
+            // sys-quick мог как раз читать файл — тогда fs не даёт открыть его на запись: повтор.
+            for (int attempt = 0; attempt < 40; ++attempt) {
+                if (FILE* f = std::fopen(TilesPath, "w")) {
+                    const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+                    std::fclose(f);
+                    log("tiles: %s %s from the menu (%s)", file.c_str(), pinned ? "pinned" : "unpinned", ok ? "ok" : "short write");
+                    return ok ? 1 : 0;
+                }
+                svcSleepThread(5'000'000ULL);
+            }
+            log("tiles: %s not written, the file stayed busy", file.c_str());
+            return 0;
+        }
         inline bool lifting = false;              // главный поток
         inline std::string liftPayload, liftLabel;
         inline s32 liftX = 0, liftY = 0;
@@ -14946,6 +15051,322 @@ namespace tsl {
         }
     }
 
+    // ── Шарики в фоне ─────────────────────────────────────────────────────────────────────────────────────────────
+    // «Прочее» в Ryzhand, ключ shake_balls в config.ini: 0 — выключено (по умолчанию), иначе ступень количества. Шарики
+    // лежат за интерфейсом окна, как в коробке: катятся по наклону консоли и разлетаются, если её потрясти. Датчик —
+    // hid six-axis с aruid 0, как ввод оверлея. Рисуются в буфер интерфейса сразу после фона, поэтому стекло (размытие
+    // GPU) остаётся: его шейдер смешивает интерфейс с размытым кадром по альфе, а шарик для него — элемент поверх фона.
+    namespace shake {
+        inline constexpr int Counts[] = { 0, 6, 12, 18, 24 };
+        inline constexpr int LevelCount = 5;
+        inline constexpr int MaxBalls = 24;
+        inline constexpr float Gravity = 2600.0f;   // пикселей в секунду за секунду на 1 g
+        inline std::atomic<int> level{0};
+
+        inline void setLevel(int value) {
+            level.store(value < 0 ? 0 : value >= LevelCount ? LevelCount - 1 : value, std::memory_order_release);
+        }
+
+        struct Ball {
+            float x, y, vx, vy, r;
+            u8 tint;
+        };
+
+        struct State {
+            Ball balls[MaxBalls];
+            int count = 0;              // сколько разложено
+            u64 lastTick = 0;           // прошлый кадр; 0 — первый кадр показа
+            u32 seed = 0x9e3779b9u;
+            float slowX = 0.0f, slowY = 0.0f, slowZ = 0.0f;   // медленная часть ускорения — наклон
+            bool slowValid = false;
+            HidSixAxisSensorHandle handles[2] = {};
+            int handleCount = 0;
+            bool started = false, handheld = false;
+            u64 styleKey = 0;           // стили консоли и первого контроллера, под которые заведён датчик
+            u64 lastSampling = 0;
+            u64 lastFreshTick = 0;      // когда пришла последняя новая выборка
+            u64 tryTick = 0;            // последняя попытка завести датчик
+            u64 styleCheckTick = 0;
+            u64 shownTick = 0;          // начало показа — для строки журнала
+            int sign = 0;               // знак осей датчика: узнаётся, когда консоль держат вертикально
+            bool reported = false;      // строка с выборкой — раз за показ
+        };
+        inline State state;
+
+        inline float random01() {
+            state.seed = state.seed * 1664525u + 1013904223u;
+            return static_cast<float>(state.seed >> 8) * (1.0f / 16777216.0f);
+        }
+
+        inline u64 styles() {
+            return (static_cast<u64>(hidGetNpadStyleSet(HidNpadIdType_Handheld)) << 32) |
+                   hidGetNpadStyleSet(HidNpadIdType_No1);
+        }
+
+        inline void stopSensor() {
+            if (!state.started) return;
+            for (int i = 0; i < state.handleCount; ++i) hidStopSixAxisSensor(state.handles[i]);
+            state.started = false;
+            state.handleCount = 0;
+        }
+
+        // Датчик того, чем сейчас играют: консоль в руках — её (Joy-Con на ней или Lite), иначе первый контроллер.
+        inline void startSensor(u64 now) {
+            state.tryTick = now;
+            const u64 key = styles();
+            const u32 handheldStyle = static_cast<u32>(key >> 32), firstStyle = static_cast<u32>(key);
+            HidNpadIdType id = HidNpadIdType_No1;
+            HidNpadStyleTag tag = HidNpadStyleTag_NpadFullKey;
+            int count = 1;
+            if (handheldStyle & HidNpadStyleTag_NpadHandheld) {
+                id = HidNpadIdType_Handheld;
+                tag = HidNpadStyleTag_NpadHandheld;
+            } else if (firstStyle & HidNpadStyleTag_NpadFullKey) {
+                tag = HidNpadStyleTag_NpadFullKey;
+            } else if (firstStyle & HidNpadStyleTag_NpadJoyDual) {
+                tag = HidNpadStyleTag_NpadJoyDual;
+                count = 2;
+            } else if (firstStyle & HidNpadStyleTag_NpadJoyLeft) {
+                tag = HidNpadStyleTag_NpadJoyLeft;
+            } else if (firstStyle & HidNpadStyleTag_NpadJoyRight) {
+                tag = HidNpadStyleTag_NpadJoyRight;
+            } else {
+                state.styleKey = key;   // нечем играть — шарики просто лежат внизу
+                return;
+            }
+            Result rc = hidGetSixAxisSensorHandles(state.handles, count, id, tag);
+            Result startRc = 0;
+            if (R_SUCCEEDED(rc)) {
+                for (int i = 0; i < count; ++i) {
+                    const Result one = hidStartSixAxisSensor(state.handles[i]);
+                    if (R_FAILED(one)) startRc = one;
+                }
+                state.handleCount = count;
+                state.started = true;
+                state.handheld = tag == HidNpadStyleTag_NpadHandheld;
+                state.lastFreshTick = now;
+            }
+            state.styleKey = key;
+            dock::log("balls: %d, motion sensor of the %s (style 0x%x): handles rc=0x%x, start rc=0x%x", state.count,
+                      tag == HidNpadStyleTag_NpadHandheld ? "console" : "first controller", static_cast<unsigned>(tag),
+                      rc, startRc);
+        }
+
+        // Ускорение в g от первого подключённого датчика. fresh — пришла новая выборка.
+        inline bool readSensor(HidVector& accel, bool& fresh) {
+            for (int i = 0; i < state.handleCount; ++i) {
+                HidSixAxisSensorState sample{};
+                if (hidGetSixAxisSensorStates(state.handles[i], &sample, 1) == 0) continue;
+                if (!(sample.attributes & HidSixAxisSensorAttribute_IsConnected)) continue;
+                accel = sample.acceleration;
+                fresh = sample.sampling_number != state.lastSampling;
+                state.lastSampling = sample.sampling_number;
+                return true;
+            }
+            return false;
+        }
+
+        inline void layout(int count) {
+            const float width = static_cast<float>(cfg::FramebufferWidth);
+            const float height = static_cast<float>(cfg::FramebufferHeight);
+            state.seed ^= static_cast<u32>(armGetSystemTick());
+            for (int i = 0; i < count; ++i) {
+                Ball& b = state.balls[i];
+                b.r = 13.0f + 13.0f * random01();
+                b.tint = static_cast<u8>(i & 3);
+                b.vx = b.vy = 0.0f;
+                for (int attempt = 0; attempt < 24; ++attempt) {
+                    b.x = b.r + (width - 2.0f * b.r) * random01();
+                    b.y = b.r + (height * 0.7f - 2.0f * b.r) * random01();
+                    bool clear = true;
+                    for (int j = 0; j < i && clear; ++j) {
+                        const float dx = b.x - state.balls[j].x, dy = b.y - state.balls[j].y;
+                        const float rr = b.r + state.balls[j].r;
+                        clear = dx * dx + dy * dy >= rr * rr;
+                    }
+                    if (clear) break;
+                }
+            }
+            state.count = count;
+        }
+
+        // Стенки коробки — края окна.
+        inline void keepInside(Ball& b, float h, bool bounce) {
+            constexpr float WallBounce = 0.45f;
+            const float width = static_cast<float>(cfg::FramebufferWidth);
+            const float height = static_cast<float>(cfg::FramebufferHeight);
+            const float slide = bounce ? 1.0f - std::min(1.0f, 3.0f * h) : 1.0f;   // трение о стенку
+            if (b.x < b.r) {
+                b.x = b.r;
+                if (bounce && b.vx < 0.0f) b.vx = -b.vx * WallBounce;
+                b.vy *= slide;
+            } else if (b.x > width - b.r) {
+                b.x = width - b.r;
+                if (bounce && b.vx > 0.0f) b.vx = -b.vx * WallBounce;
+                b.vy *= slide;
+            }
+            if (b.y < b.r) {
+                b.y = b.r;
+                if (bounce && b.vy < 0.0f) b.vy = -b.vy * WallBounce;
+                b.vx *= slide;
+            } else if (b.y > height - b.r) {
+                b.y = height - b.r;
+                if (bounce && b.vy > 0.0f) b.vy = -b.vy * WallBounce;
+                b.vx *= slide;
+            }
+        }
+
+        inline void step(float h, float gx, float gy) {
+            constexpr float BallBounce = 0.6f, MaxSpeed = 3500.0f;
+            const float drag = 1.0f - 0.5f * h;
+            for (int i = 0; i < state.count; ++i) {
+                Ball& b = state.balls[i];
+                b.vx = (b.vx + gx * h) * drag;
+                b.vy = (b.vy + gy * h) * drag;
+                const float v2 = b.vx * b.vx + b.vy * b.vy;
+                if (v2 > MaxSpeed * MaxSpeed) {
+                    const float k = MaxSpeed / std::sqrt(v2);
+                    b.vx *= k;
+                    b.vy *= k;
+                }
+                b.x += b.vx * h;
+                b.y += b.vy * h;
+                keepInside(b, h, true);
+            }
+            // Столкновения: раздвинуть по массам (масса ~ площади) и обменяться импульсом вдоль линии центров.
+            for (int i = 0; i < state.count; ++i) {
+                Ball& a = state.balls[i];
+                for (int j = i + 1; j < state.count; ++j) {
+                    Ball& c = state.balls[j];
+                    const float dx = c.x - a.x, dy = c.y - a.y, rr = a.r + c.r;
+                    const float d2 = dx * dx + dy * dy;
+                    if (d2 >= rr * rr || d2 < 1e-4f) continue;
+                    const float d = std::sqrt(d2);
+                    const float nx = dx / d, ny = dy / d;
+                    const float ma = a.r * a.r, mc = c.r * c.r, inv = 1.0f / (ma + mc);
+                    const float overlap = rr - d;
+                    a.x -= nx * overlap * mc * inv;
+                    a.y -= ny * overlap * mc * inv;
+                    c.x += nx * overlap * ma * inv;
+                    c.y += ny * overlap * ma * inv;
+                    const float rel = (c.vx - a.vx) * nx + (c.vy - a.vy) * ny;
+                    if (rel < 0.0f) {
+                        const float impulse = -(1.0f + BallBounce) * rel * ma * mc * inv;
+                        a.vx -= impulse / ma * nx;
+                        a.vy -= impulse / ma * ny;
+                        c.vx += impulse / mc * nx;
+                        c.vy += impulse / mc * ny;
+                    }
+                }
+            }
+            for (int i = 0; i < state.count; ++i) keepInside(state.balls[i], h, false);
+        }
+
+        inline void draw(gfx::Renderer* renderer) {
+            const Color tints[4] = {
+                ult::useSwitch2Style ? s2HighlightColor1 : highlightColor1,
+                ult::useSwitch2Style ? s2HighlightColor2 : highlightColor2,
+                ult::useSwitch2Style ? s2HighlightColor3 : highlightColor3,
+                ult::useSwitch2Style ? s2HighlightColor4 : highlightColor4,
+            };
+            for (int i = 0; i < state.count; ++i) {
+                const Ball& b = state.balls[i];
+                Color body = tints[b.tint];
+                body.a = 0x7;
+                renderer->drawSoftCircle(b.x, b.y, b.r, gfx::Renderer::a(body));
+                // Блик сверху слева — шарик, а не пятно.
+                const Color shine = { 0xF, 0xF, 0xF, 0x5 };
+                renderer->drawSoftCircle(b.x - b.r * 0.32f, b.y - b.r * 0.36f, b.r * 0.38f, gfx::Renderer::a(shine));
+            }
+        }
+
+        // Окно прячется: датчик больше не нужен, следующий показ начнёт без скачка времени.
+        inline void pause() {
+            stopSensor();
+            state.lastTick = 0;
+            state.slowValid = false;
+            state.reported = false;
+        }
+
+        inline void shutdown() {
+            stopSensor();
+        }
+
+        inline void frame(gfx::Renderer* renderer) {
+            if (overlayAppletMode) return;   // панель меню HOME — без шариков
+            const int count = Counts[level.load(std::memory_order_acquire)];
+            if (count == 0) {
+                if (state.count) {
+                    stopSensor();
+                    state.count = 0;
+                }
+                return;
+            }
+            if (state.count != count) layout(count);
+            const u64 now = armGetSystemTick();
+            const bool showStart = state.lastTick == 0;
+            float dt = showStart ? 0.0f : static_cast<float>(armTicksToNs(now - state.lastTick)) * 1e-9f;
+            state.lastTick = now;
+            if (dt > 0.05f) dt = 0.05f;   // окно стояло — не догонять
+            if (showStart) state.shownTick = now;
+
+            // Датчик: завести (не чаще раза в секунду); сменились контроллеры — заново; выборки встали (датчик остановил
+            // другой оверлей — у всех aruid 0) — заново.
+            if (!state.started) {
+                if (!state.tryTick || armTicksToNs(now - state.tryTick) >= 1'000'000'000ULL) startSensor(now);
+            } else if (armTicksToNs(now - state.styleCheckTick) >= 1'000'000'000ULL) {
+                state.styleCheckTick = now;
+                if (styles() != state.styleKey) stopSensor();
+            }
+            float gx = 0.0f, gy = 1.0f;   // датчика нет — шарики лежат внизу
+            HidVector raw{};
+            bool fresh = false;
+            if (state.started && readSensor(raw, fresh)) {
+                if (fresh) state.lastFreshTick = now;
+                else if (armTicksToNs(now - state.lastFreshTick) > 500'000'000ULL) {
+                    stopSensor();
+                    state.tryTick = 0;
+                }
+                // Знак осей: консоль держат вертикально экраном к себе — тяжесть вниз по экрану. До этого — как у
+                // ускорения покоя «вверх» (+1 g по оси, что смотрит в небо).
+                const float ax = std::fabs(raw.x), ay = std::fabs(raw.y), az = std::fabs(raw.z);
+                if (!state.sign && state.handheld && ay > 0.6f && ay > ax && ay > az) {
+                    state.sign = raw.y > 0.0f ? 1 : -1;
+                    dock::log("balls: the console is upright, axis sign %d", state.sign);
+                }
+                const float s = state.sign ? static_cast<float>(state.sign) : 1.0f;
+                if (!state.slowValid) {
+                    state.slowX = raw.x;
+                    state.slowY = raw.y;
+                    state.slowZ = raw.z;
+                    state.slowValid = true;
+                }
+                const float k = std::min(1.0f, dt * 4.0f);   // наклон — за ~0,25 с, тряска — сразу
+                state.slowX += (raw.x - state.slowX) * k;
+                state.slowY += (raw.y - state.slowY) * k;
+                state.slowZ += (raw.z - state.slowZ) * k;
+                // Экран: x вправо, y вниз.
+                const float tiltX = -s * state.slowX, tiltY = s * state.slowY;
+                const float shakeX = -s * (raw.x - state.slowX) * 1.4f, shakeY = s * (raw.y - state.slowY) * 1.4f;
+                gx = tiltX + shakeX;
+                // Контроллер держат лёжа: вниз — всегда низ экрана, наклон вбок катит шарики.
+                gy = (state.handheld ? tiltY : 1.0f) + shakeY;
+                if (!state.reported && armTicksToNs(now - state.shownTick) >= 1'000'000'000ULL) {
+                    state.reported = true;
+                    dock::log("balls: accel x=%.2f y=%.2f z=%.2f g, on screen x=%.2f y=%.2f, axis sign %d",
+                              static_cast<double>(raw.x), static_cast<double>(raw.y), static_cast<double>(raw.z),
+                              static_cast<double>(gx), static_cast<double>(gy), state.sign);
+                }
+            }
+            if (dt > 0.0f) {
+                const int steps = std::min(9, static_cast<int>(dt / 0.006f) + 1);
+                const float h = dt / static_cast<float>(steps);
+                for (int i = 0; i < steps; ++i) step(h, gx * Gravity, gy * Gravity);
+            }
+            draw(renderer);
+        }
+    }
+
     // Overlay
     
     /**
@@ -15068,6 +15489,7 @@ namespace tsl {
          *
          */
         void hide(bool useNoFade = false) {
+            shake::pause();   // датчик движения шарикам больше не нужен
             // Правый оверлей (второй загрузчик) не прячется, а закрывается: спрятанный держал бы свои службы и память.
             if (dock::docked()) {
                 dock::log("closing instead of hiding");
@@ -18910,6 +19332,7 @@ extern "C" {
         #endif
         
         fsExit();
+        tsl::shake::shutdown();   // датчик движения — до выхода из hid
         hidExit();
         plExit();
         pmdmntExit();

@@ -15,6 +15,7 @@
 #include <deko3d.hpp>
 
 #include <global_vars.hpp>
+#include <log_flag.hpp>
 #include <ini_funcs.hpp>
 
 #include "glass_shaders.hpp"
@@ -484,6 +485,7 @@ ryz::glass::Affine captureMap(const backdrop::Frame& f) {
 bool g_logQuiet = false;
 
 void log(const char* fmt, ...) {
+    if (!ult::logFlagEnabled()) return;   // журнал стекла — только при config/ryazhahand/log.flag
     mutexLock(&g_logMutex);
     if (g_logQuiet || !fsdevGetDeviceFileSystem("sdmc")) {
         mutexUnlock(&g_logMutex);
