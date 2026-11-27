@@ -62,6 +62,7 @@ constexpr unsigned BlurLevels = 4;
 constexpr u64 HoldPrepareNs = 700'000'000;
 constexpr u64 HoldBackdropNs = 150'000'000;
 constexpr u32 UniformBytes = DK_UNIFORM_BUF_ALIGNMENT;
+constexpr u32 PresentUniformBytes = 0x400;   // композит: стекло и вода в фоне (shaders/present.frag, Params)
 constexpr u32 CaptureCommandBytes = 0x4000;         // список захвата фона — одна отрисовка, пишется при смене буфера
 
 u64 g_t0 = 0;
@@ -102,7 +103,16 @@ struct Params {
     float panel[4];
     float misc[4];
     float glass[4];
+    float water[4];          // сила, время, ширина столбца, сколько частиц
+    float light[4];          // тяжесть на экране
+    float columns[96];       // высоты столбцов воды над дном
+    float drops[24 * 4];     // брызги и пузырьки: x, y, радиус, пузырёк ли
 };
+
+// Вода в фоне (tsl::water): что процессор насчитал на этот кадр — water, light, columns, drops подряд, как в Params.
+constexpr u32 WaterFloats = 4 + 4 + 96 + 24 * 4;
+float g_water[WaterFloats] = {};
+bool g_waterSet = false;   // ставит ryzGlassSetWater в этом кадре; ryzGpuBegin сбрасывает
 
 // Параметры захвата фона (shaders/capture.frag, Params).
 struct CaptureParams {
@@ -313,7 +323,7 @@ bool prepare(u32 width, u32 height) {
         .create();
     if (!g.backdropMem || !g.paramMem || !g.captureParamMem || !g.captureMem) return false;
     // До первого кадра дисплея фона нет: композит выводит интерфейс как есть.
-    std::memset(g.paramMem.getCpuAddr(), 0, UniformBytes);
+    std::memset(g.paramMem.getCpuAddr(), 0, PresentUniformBytes);
     std::memset(g.captureParamMem.getCpuAddr(), 0, UniformBytes);
     for (unsigned i = 0; i < BlurLevels; ++i) g.blurImages[i].initialize(blurLayouts[i], g.backdropMem, blurOffsets[i]);
 
@@ -353,7 +363,7 @@ bool prepare(u32 width, u32 height) {
         g.cmd.bindImageDescriptorSet(descAddr, 1 + BlurLevels);
         g.cmd.bindSamplerDescriptorSet(descAddr + 0x100, 2);
         g.cmd.bindTextures(DkStage_Fragment, 0, { dkMakeTextureHandle(0, 0), dkMakeTextureHandle(1, 1) });
-        g.cmd.bindUniformBuffer(DkStage_Fragment, 0, g.paramMem.getGpuAddr(), UniformBytes);
+        g.cmd.bindUniformBuffer(DkStage_Fragment, 0, g.paramMem.getGpuAddr(), PresentUniformBytes);
         g.cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(DkFace_None));
         g.cmd.bindColorState(dk::ColorState{});
         g.cmd.bindColorWriteState(dk::ColorWriteState{});
@@ -618,6 +628,17 @@ extern "C" void ryzGlassSetEnabled(bool on) {
 extern "C" bool ryzGlassBackdropReady(void) { return g.haveFrame && !g.lost; }
 extern "C" bool ryzGlassIsEnabled(void) { return g_enabled.load(std::memory_order_relaxed); }
 
+// Вода этого кадра: зовёт рамка оверлея между ryzGpuBegin и ryzGpuEnd; не позвала — воды в кадре нет.
+extern "C" void ryzGlassSetWater(const float* data, u32 count) {
+    if (!data || count > WaterFloats) {
+        g_waterSet = false;
+        return;
+    }
+    std::memset(g_water, 0, sizeof(g_water));
+    std::memcpy(g_water, data, count * sizeof(float));
+    g_waterSet = true;
+}
+
 extern "C" void ryzGpuStart(NWindow*, u32 width, u32 height, const float layerRect[4]) {
     if (!g.configured || g_job.started) return;
     g_job.width = width;
@@ -681,6 +702,7 @@ extern "C" bool ryzGpuAttach(NWindow* window, void** buffer, u32* bufferSize) {
 }
 
 extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
+    g_waterSet = false;
     if (g.lost) return nullptr;
     // Видеочип ещё переносит прошлый кадр из этого же буфера — подождать его.
     if (g.inFlight) {
@@ -755,6 +777,7 @@ extern "C" void ryzGpuEnd(void) {
     params.glass[0] = float(GlassBackgroundAlpha) / 15.0f;
     params.glass[1] = GlassSaturation;
     params.glass[2] = PanelGlassBrightness;
+    if (g_waterSet) std::memcpy(params.water, g_water, sizeof(g_water));
     std::memcpy(g.paramMem.getCpuAddr(), &params, sizeof(params));
     if (g.captureThisFrame) {
         const backdrop::Frame& f = g.frame;

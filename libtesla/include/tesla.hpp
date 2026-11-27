@@ -393,6 +393,8 @@ extern "C" {
     // кадр без размытия, фон темы как есть. Меню Ryzhand и системный апплет готовят видеочип и при выключенном размытии
     // (кадры через libnx, пока его не включат) — у них оно включается на лету; остальные оверлеи читают ключ при запуске.
     void ryzGlassSetEnabled(bool on) __attribute__((weak));
+    // Вода в фоне этого кадра — стеклу: шейдер рисует её между размытым кадром и интерфейсом (tsl::water).
+    void ryzGlassSetWater(const float* data, u32 count) __attribute__((weak));
     // Слой сдвинули (окно оверлея перетащили за шапку): новый layerRect для поиска своего окна на экране.
     void ryzGpuSetLayerRect(const float layerRect[4]) __attribute__((weak));
 }
@@ -3955,7 +3957,10 @@ namespace tsl {
                 return yPart + ((px >> 5u) << 12u) + ((px & 16u) << 3u) + ((px & 8u) << 1u) + (px & 7u);
             }
 
-            // Вода в фоне (tsl::water). surface[x] — поверхность в столбце пикселей x (px от верха). Тело — построчно
+            // Кадр выводит видеочип (стекло): воду и прочее, что умеет шейдер, рисует он.
+            inline bool onGpu() const { return this->m_gpu && this->m_currentFramebuffer != nullptr; }
+
+            // Вода в фоне без стекла (tsl::water). surface[x] — поверхность в столбце пикселей x (px от верха). Тело — построчно
             // заливкой NEON с переходом цвета от поверхности ко дну; пиксель поверхности — по доле под водой, под ним —
             // светлая кромка. Всё смешивается с уже нарисованным фоном.
             inline void drawWater(const float* surface, const s32 count, const float top, const Color& shallow,
@@ -14241,6 +14246,38 @@ namespace tsl {
         // Окно перенесли: 1 — влево, 2 — вправо; в config.ini пишет фоновый поток.
         inline std::atomic<u8> savedSide{0};
 
+        // Левый загрузчик меняет оверлей (Ryzhand запустил оверлей, оверлей вернулся в меню): следующий сразу встанет на
+        // то же место. Уходящий с кнопками оставляет метку (тик в нс) — соседи не забирают кнопки и ждут его до 3 с.
+        inline constexpr const char* HandoffPath = "sdmc:/config/ryazhahand/flags/HANDOFF.flag";
+        inline constexpr u64 HandoffWaitNs = 3'000'000'000ULL;
+        inline u64 handoffUntilNs = 0;   // главный поток: ждём соседа до этого времени
+
+        inline void announceHandoff(bool switching) {
+            if (overlayAppletMode || docked() || !switching || !buttons.load(std::memory_order_acquire)) return;
+            char text[32];
+            const int n = std::snprintf(text, sizeof(text), "%llu",
+                                        static_cast<unsigned long long>(armTicksToNs(armGetSystemTick())));
+            for (int attempt = 0; attempt < 20; ++attempt) {
+                if (FILE* f = std::fopen(HandoffPath, "w")) {
+                    std::fwrite(text, 1, static_cast<size_t>(n), f);
+                    std::fclose(f);
+                    log("buttons: switching overlays here, the next one keeps them");
+                    return;
+                }
+                svcSleepThread(5'000'000ULL);
+            }
+        }
+
+        inline bool handoffFresh(u64 nowNs) {
+            if (!fileExists(HandoffPath)) return false;
+            unsigned long long tick = 0;
+            if (FILE* f = std::fopen(HandoffPath, "r")) {
+                if (std::fscanf(f, "%llu", &tick) != 1) tick = 0;
+                std::fclose(f);
+            }
+            return tick && nowNs >= tick && nowNs - tick < HandoffWaitNs;
+        }
+
         // Окно — панель 448x720 (HUD монитора и полноэкранные режимы — не окно).
         inline bool active() { return ult::correctFrameSize; }
 
@@ -14453,10 +14490,27 @@ namespace tsl {
                 } else if (lastOpen && otherSpec(i).panel) {
                     events |= PanelClosed;
                 } else if (lastOpen && lastButtons) {
-                    handedBack = true;
+                    // Соседний загрузчик меняет оверлей — кнопки ждут следующий, а не уходят сюда на секунду.
+                    if (handoffFresh(nowNs)) {
+                        handoffUntilNs = nowNs + HandoffWaitNs;
+                        log("buttons: the other side is switching overlays, waiting for it");
+                    } else {
+                        handedBack = true;
+                    }
                 }
             }
-            if (open && anyWasOpen && !anyOpen) buttons.store(true, std::memory_order_release);
+            if (handoffUntilNs) {
+                if (anyOpen) {
+                    handoffUntilNs = 0;   // сосед вернулся — кнопки у него (свежее окно)
+                } else if (nowNs >= handoffUntilNs) {
+                    handoffUntilNs = 0;
+                    if (open) {
+                        buttons.store(true, std::memory_order_release);
+                        log("buttons: the other side did not come back, taking them");
+                    }
+                }
+            }
+            if (open && anyWasOpen && !anyOpen && !handoffUntilNs) buttons.store(true, std::memory_order_release);
             // Оверлей с другой стороны закрылся с кнопками — они этому оверлею, а не никому (панель sys-quick берёт их, только
             // когда окон рядом не осталось).
             if (open && handedBack && !overlayAppletMode) {
@@ -15114,52 +15168,69 @@ namespace tsl {
 
     // ── Вода в фоне ───────────────────────────────────────────────────────────────────────────────────────────────
     // «Прочее» в Ryzhand, ключ water_level в config.ini: 0 — выключено (по умолчанию), 1..3 — вода на четверть, треть или
-    // половину окна; меню Ryzhand и панель sys-quick меняют её на лету. Вода за интерфейсом живёт, как в аквариуме:
-    // поверхность держит горизонт при наклоне консоли, тряска гонит волны и брызги, палец мутит воду, перетаскивание окна
-    // её раскачивает. Датчик — hid six-axis с aruid процесса (у оверлея 0, у sys-quick — свой); данные к aruid идут, только
-    // когда hid:sys 505 его допустил: 20.11 без допуска датчик отдавал покой (0, 0, -1), и шарики стояли. Рисуется в буфер
-    // интерфейса сразу после фона: стекло (размытие GPU) смешивает её с размытым кадром, как любой элемент поверх фона.
+    // половину окна; меню Ryzhand и панель sys-quick меняют её на лету. Процессор считает поверхность: 96 столбцов-пружин
+    // тянутся к наклонной глади, а наклон глади догоняет горизонт с раскачкой — как вода в баке (период ~2 с); рывок
+    // толкает наклон и пускает волны, палец делает ямку, перетаскивание окна раскачивает; пузырьки и брызги. Рисует воду
+    // видеочип — шейдер стекла кладёт её между размытым кадром и интерфейсом; без стекла — процессор, проще.
+    // Датчик: Joy-Con своему aruid даже с допуском hid:sys 505 отдают покой (0, 0, -1) — живые данные даёт встроенный
+    // датчик консоли (SevenSixAxisSensor). Он у hid один на систему: 27.11 его держали Ryzhand и sys-quick сразу, оба
+    // закрыли его почти одновременно — hid упал. Поэтому его держит одно окно — то, у которого кнопки.
     namespace water {
         inline constexpr int LevelCount = 4;
         inline constexpr float Fill[LevelCount] = { 0.0f, 0.25f, 1.0f / 3.0f, 0.5f };
-        inline constexpr int Columns = 56;             // столбцы воды по ширине окна
-        inline constexpr float Gravity = 1600.0f;      // пикселей в секунду за секунду на 1 g
-        inline constexpr int MaxDrops = 40;
+        inline constexpr int Columns = 96;             // столбцы поверхности по ширине окна
+        inline constexpr float Gravity = 1600.0f;      // пикселей в секунду за секунду на 1 g (брызги, пузырьки)
+        inline constexpr int MaxParticles = 24;        // брызги и пузырьки — столько берёт шейдер стекла
+        inline constexpr const char* OwnerPath = "sdmc:/config/ryazhahand/flags/MOTION_OWNER.flag";
         inline std::atomic<int> level{0};
 
         inline void setLevel(int value) {
             level.store(value < 0 ? 0 : value >= LevelCount ? LevelCount - 1 : value, std::memory_order_release);
         }
 
-        struct Drop {
-            float x, y, vx, vy, r;
+        struct Particle {
+            float x, y, vx, vy, r, phase;
+            bool bubble;
+        };
+
+        // Источник выборок: последнее значение и когда оно менялось — живой датчик шумит в последних знаках.
+        struct Feed {
+            HidVector last{};
+            u64 changedTick = 0;
         };
 
         struct State {
-            float h[Columns] = {};       // глубина столбца, px
-            float u[Columns + 1] = {};   // скорость воды на границах столбцов, px/s (вправо — плюс)
-            float rise[Columns] = {};    // как быстро поднимается поверхность, px/s — брызги
-            float volume = 0.0f;         // сколько воды налито (сумма глубин); к уровню идёт плавно
-            bool poured = false;         // первый кадр процесса: вода уже налита, без наливания
-            Drop drops[MaxDrops];
-            int dropCount = 0;
+            float h[Columns] = {};       // высота поверхности над дном, px
+            float v[Columns] = {};       // скорость поверхности (вверх — плюс), px/s
+            float volume = 0.0f;         // сколько воды налито (сумма высот); к уровню идёт плавно
+            bool poured = false;         // первый кадр процесса: вода уже налита
+            float slope = 0.0f, slopeSpeed = 0.0f;   // наклон глади (px на px) и его скорость — раскачка
+            Particle particles[MaxParticles];
+            int particleCount = 0;
+            float bubbleClock = 0.0f;
             u32 seed = 0x2545f491u;
             u64 lastTick = 0;            // прошлый кадр; 0 — первый кадр показа
-            float slowX = 0.0f, slowY = 0.0f;   // медленная часть ускорения — наклон
+            float time = 0.0f;           // для ряби и каустики в шейдере, с
+            float slowX = 0.0f, slowY = 0.0f;
             bool slowValid = false;
-            float lastEdge = 0.0f, edgeSpeed = 0.0f;   // окно тащат — вода раскачивается
+            float lastEdge = 0.0f, edgeSpeed = 0.0f;
             bool edgeValid = false;
             bool touching = false;
             float touchX = 0.0f;
+            float gx = 0.0f, gy = 1.0f;  // тяжесть на экране этого кадра, g
+            // датчик
             HidSixAxisSensorHandle handles[2] = {};
             int handleCount = 0;
             bool started = false, handheld = false;
-            u64 styleKey = 0, lastSampling = 0, lastFreshTick = 0, tryTick = 0, styleCheckTick = 0, shownTick = 0;
-            HidVector lastRaw = {};
-            u32 sameCount = 0;           // одинаковые выборки подряд: данных нет — допуск и датчик заново
-            int staleTries = 0;          // сколько раз за показ так заводили заново
+            u64 styleKey = 0, tryTick = 0, styleCheckTick = 0, shownTick = 0;
+            Feed own, console;
+            bool consoleReady = false;   // встроенный датчик консоли у этого процесса
+            u64 consoleTryTick = 0;
+            int consoleAccel = -1;       // где в выборке консоли ускорение: 0 или 3; -1 — ещё не узнали
+            bool consoleLogged = false;
+            int liveSource = -1;         // 0 — Joy-Con, 1 — консоль
             int sign = 0;                // знак осей: узнаётся, когда консоль держат вертикально
-            bool reported = false;
+            bool reported = false, silentReported = false;
         };
         inline State state;
 
@@ -15173,11 +15244,79 @@ namespace tsl {
                    hidGetNpadStyleSet(HidNpadIdType_No1);
         }
 
+        inline u64 ownPid() {
+            u64 pid = 0;
+            svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
+            return pid;
+        }
+
+        inline u64 ownerPid() {
+            if (!dock::fileExists(OwnerPath)) return 0;
+            unsigned long long pid = 0;
+            if (FILE* f = std::fopen(OwnerPath, "r")) {
+                if (std::fscanf(f, "%llu", &pid) != 1) pid = 0;
+                std::fclose(f);
+            }
+            return pid;
+        }
+
+        // Владелец жив и он из наших: оверлей в одном из загрузчиков или sys-quick (номер мог достаться другой программе).
+        inline bool ownerAlive(u64 pid) {
+            u64 tid = 0;
+            if (!pid || R_FAILED(pmdmntGetProgramId(&tid, pid))) return false;
+            return tid == 0x420000000007E51AULL || tid == 0x420000000007E51CULL || tid == 0x010000000000100CULL;
+        }
+
+        // Отдать встроенный датчик: стоп, пауза (hid дорабатывает выборку), потом память; метка — прочь.
+        inline void releaseConsole() {
+            if (!state.consoleReady) return;
+            hidStopSevenSixAxisSensor();
+            svcSleepThread(40'000'000ULL);
+            hidFinalizeSevenSixAxisSensor();
+            state.consoleReady = false;
+            state.console = Feed{};
+            if (state.liveSource == 1) state.liveSource = -1;
+            if (ownerPid() == ownPid()) dock::removeRetrying(OwnerPath);
+            dock::log("water: console sensor released");
+        }
+
+        // Взять встроенный датчик, если он ничей: метка своя, и сосед её не перебил (пишут оба — остаётся последний).
+        inline void acquireConsole(u64 now) {
+            state.consoleTryTick = now;
+            const u64 mine = ownPid();
+            const u64 owner = ownerPid();
+            if (owner && owner != mine && ownerAlive(owner)) return;
+            bool written = false;
+            for (int attempt = 0; attempt < 20 && !written; ++attempt) {
+                if (FILE* f = std::fopen(OwnerPath, "w")) {
+                    std::fprintf(f, "%llu", static_cast<unsigned long long>(mine));
+                    std::fclose(f);
+                    written = true;
+                } else {
+                    svcSleepThread(5'000'000ULL);
+                }
+            }
+            if (!written) return;
+            svcSleepThread(30'000'000ULL);
+            if (ownerPid() != mine) return;
+            Result rc = hidInitializeSevenSixAxisSensor();
+            if (R_SUCCEEDED(rc)) {
+                rc = hidStartSevenSixAxisSensor();
+                if (R_SUCCEEDED(rc)) state.consoleReady = true;
+                else hidFinalizeSevenSixAxisSensor();
+            }
+            if (!state.consoleReady) dock::removeRetrying(OwnerPath);
+            state.consoleAccel = -1;
+            dock::log("water: console sensor %s rc=0x%x", state.consoleReady ? "taken" : "not taken", rc);
+        }
+
         inline void stopSensor() {
-            if (!state.started) return;
-            for (int i = 0; i < state.handleCount; ++i) hidStopSixAxisSensor(state.handles[i]);
-            state.started = false;
-            state.handleCount = 0;
+            if (state.started) {
+                for (int i = 0; i < state.handleCount; ++i) hidStopSixAxisSensor(state.handles[i]);
+                state.started = false;
+            }
+            releaseConsole();
+            state.liveSource = -1;
         }
 
         // Датчик того, чем сейчас играют: консоль в руках — её (Joy-Con на ней или Lite), иначе первый контроллер.
@@ -15204,40 +15343,85 @@ namespace tsl {
                 state.styleKey = key;   // нечем играть — вода лежит ровно
                 return;
             }
-            // Допуск своего aruid к данным датчика: без него hid кладёт в общую память покой.
+            state.styleKey = key;
+            const Result handlesRc = hidGetSixAxisSensorHandles(state.handles, count, id, tag);
+            if (R_FAILED(handlesRc)) {
+                dock::log("water: no motion sensor handles rc=0x%x", handlesRc);
+                return;
+            }
+            state.handleCount = count;
+            state.handheld = tag == HidNpadStyleTag_NpadHandheld;
+            state.started = true;
+            state.silentReported = false;
+            state.own = Feed{};
             const u64 aruid = appletGetAppletResourceUserId();
             const Result permitRc = hlp::hidsysEnableAppletToGetSixAxisSensor(true, aruid);
-            const Result rc = hidGetSixAxisSensorHandles(state.handles, count, id, tag);
-            Result startRc = 0;
-            if (R_SUCCEEDED(rc)) {
-                for (int i = 0; i < count; ++i) {
-                    const Result one = hidStartSixAxisSensor(state.handles[i]);
-                    if (R_FAILED(one)) startRc = one;
-                }
-                state.handleCount = count;
-                state.started = true;
-                state.handheld = tag == HidNpadStyleTag_NpadHandheld;
-                state.lastFreshTick = now;
-                state.sameCount = 0;
+            Result ownRc = 0;
+            for (int i = 0; i < count; ++i) {
+                const Result one = hidStartSixAxisSensor(state.handles[i]);
+                if (R_FAILED(one)) ownRc = one;
             }
-            state.styleKey = key;
-            dock::log("water: motion sensor of the %s (style 0x%x): access rc=0x%x (aruid 0x%llx), handles rc=0x%x, start rc=0x%x",
-                      tag == HidNpadStyleTag_NpadHandheld ? "console" : "first controller", static_cast<unsigned>(tag),
-                      permitRc, static_cast<unsigned long long>(aruid), rc, startRc);
+            dock::log("water: controller sensor of the %s: aruid 0x%llx access rc=0x%x start rc=0x%x",
+                      state.handheld ? "console" : "first controller", static_cast<unsigned long long>(aruid), permitRc, ownRc);
         }
 
-        // Ускорение в g от первого подключённого датчика. fresh — пришла новая выборка.
-        inline bool readSensor(HidVector& accel, bool& fresh) {
-            for (int i = 0; i < state.handleCount; ++i) {
-                HidSixAxisSensorState sample{};
-                if (hidGetSixAxisSensorStates(state.handles[i], &sample, 1) == 0) continue;
-                if (!(sample.attributes & HidSixAxisSensorAttribute_IsConnected)) continue;
-                accel = sample.acceleration;
-                fresh = sample.sampling_number != state.lastSampling;
-                state.lastSampling = sample.sampling_number;
-                return true;
+        inline bool feedLive(Feed& feed, const HidVector& a, u64 now) {
+            if (a.x != feed.last.x || a.y != feed.last.y || a.z != feed.last.z) {
+                feed.changedTick = now;
+                feed.last = a;
             }
-            return false;
+            return feed.changedTick && armTicksToNs(now - feed.changedTick) < 300'000'000ULL;
+        }
+
+        // Ускорение в g: Joy-Con, если данные живые, иначе встроенный датчик консоли (если он у этого окна).
+        inline bool readMotion(u64 now, HidVector& accel) {
+            int chosen = -1;
+            HidSixAxisSensorState sample{};
+            if (state.handleCount > 0 && hidGetSixAxisSensorStates(state.handles[0], &sample, 1) > 0 &&
+                (sample.attributes & HidSixAxisSensorAttribute_IsConnected) &&
+                feedLive(state.own, sample.acceleration, now)) {
+                chosen = 0;
+                accel = sample.acceleration;
+            }
+            if (state.consoleReady) {
+                HidSevenSixAxisSensorState console{};
+                size_t total = 0;
+                if (R_SUCCEEDED(hidGetSevenSixAxisSensorStates(&console, 1, &total)) && total) {
+                    const float* f = console.unk_x18;
+                    if (state.consoleAccel < 0) {
+                        // Ускорение — та тройка, что по модулю около 1 g (в покое это тяжесть).
+                        const float m0 = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+                        const float m1 = std::sqrt(f[3] * f[3] + f[4] * f[4] + f[5] * f[5]);
+                        if (m0 > 0.6f && m0 < 1.6f) state.consoleAccel = 0;
+                        else if (m1 > 0.6f && m1 < 1.6f) state.consoleAccel = 3;
+                        if (!state.consoleLogged) {
+                            state.consoleLogged = true;
+                            dock::log("water: console sensor sample %.2f %.2f %.2f | %.2f %.2f %.2f, acceleration at %d",
+                                      static_cast<double>(f[0]), static_cast<double>(f[1]), static_cast<double>(f[2]),
+                                      static_cast<double>(f[3]), static_cast<double>(f[4]), static_cast<double>(f[5]),
+                                      state.consoleAccel);
+                        }
+                    }
+                    if (state.consoleAccel >= 0) {
+                        const HidVector a{ f[state.consoleAccel], f[state.consoleAccel + 1], f[state.consoleAccel + 2] };
+                        if (feedLive(state.console, a, now) && chosen < 0) {
+                            chosen = 1;
+                            accel = a;
+                        }
+                    }
+                }
+            }
+            if (chosen != state.liveSource) {
+                if (chosen >= 0)
+                    dock::log("water: live motion data from the %s", chosen == 0 ? "controller sensor" : "console sensor");
+                state.liveSource = chosen;
+            }
+            if (chosen < 0 && !state.silentReported && armTicksToNs(now - state.shownTick) >= 2'000'000'000ULL) {
+                state.silentReported = true;
+                dock::log("water: no live motion data after 2 s (console sensor %s)",
+                          state.consoleReady ? "on" : "with another window or off");
+            }
+            return chosen >= 0;
         }
 
         inline float total() {
@@ -15246,92 +15430,150 @@ namespace tsl {
             return sum;
         }
 
-        // Мелкая вода (уравнения Сен-Венана) на сетке со сдвигом: глубины в столбцах, скорости на их границах; стенки —
-        // края окна. gx, gy — тяжесть на экране (x вправо, y вниз), px/s².
-        inline void step(float h, float gx, float gy, float dx) {
-            const float damping = 1.0f - std::min(1.0f, 0.8f * h);
-            const float limit = 0.45f * dx / h;   // за шаг вода уходит не дальше полстолбца
-            for (int i = 1; i < Columns; ++i) {
-                float v = state.u[i] + h * (gx - gy * (state.h[i] - state.h[i - 1]) / dx);
-                v *= damping;
-                // Над сухим дном воде нечего нести: скорость между двумя сухими столбцами — ноль, иначе край дрожит.
-                state.u[i] = state.h[i - 1] < 0.5f && state.h[i] < 0.5f ? 0.0f : v < -limit ? -limit : v > limit ? limit : v;
+        // Уровень глади (высота посередине) при наклоне slope: сумма высот = объём, сухое — ноль.
+        inline float levelFor(float slope, float dx) {
+            const float center = 0.5f * dx * static_cast<float>(Columns);
+            float lo = -2000.0f, hi = 4000.0f;
+            for (int it = 0; it < 24; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                float sum = 0.0f;
+                for (int i = 0; i < Columns; ++i)
+                    sum += std::max(0.0f, mid + slope * ((static_cast<float>(i) + 0.5f) * dx - center));
+                if (sum < state.volume) lo = mid;
+                else hi = mid;
             }
-            state.u[0] = state.u[Columns] = 0.0f;
-            float flux[Columns + 1];
-            flux[0] = flux[Columns] = 0.0f;
-            for (int i = 1; i < Columns; ++i) flux[i] = state.u[i] * (state.u[i] > 0.0f ? state.h[i - 1] : state.h[i]);
-            // Сухой столбец не отдаёт больше, чем в нём есть.
+            return 0.5f * (lo + hi);
+        }
+
+        // Столбцы-пружины: к своей высоте на наклонной глади, затухание, волны бегут к соседям (~260 px/s).
+        inline void stepSurface(float dt, float dx, float levelMid) {
+            constexpr float K = 60.0f, D = 2.6f, Speed = 260.0f;
+            const float spread = Speed * Speed / (dx * dx);
+            const float center = 0.5f * dx * static_cast<float>(Columns);
             for (int i = 0; i < Columns; ++i) {
-                const float out = std::max(0.0f, flux[i + 1]) - std::min(0.0f, flux[i]);
-                const float most = state.h[i] * dx / h;
-                if (out > most && out > 0.0f) {
-                    const float k = most / out;
-                    if (flux[i + 1] > 0.0f) flux[i + 1] *= k;
-                    if (flux[i] < 0.0f) flux[i] *= k;
+                const float target = std::max(0.0f, levelMid + state.slope * ((static_cast<float>(i) + 0.5f) * dx - center));
+                const float left = state.h[i > 0 ? i - 1 : 0], right = state.h[i + 1 < Columns ? i + 1 : Columns - 1];
+                state.v[i] += (K * (target - state.h[i]) - D * state.v[i] + spread * (left + right - 2.0f * state.h[i])) * dt;
+            }
+            for (int i = 0; i < Columns; ++i) {
+                state.h[i] += state.v[i] * dt;
+                if (state.h[i] < 0.0f) {
+                    state.h[i] = 0.0f;
+                    if (state.v[i] < 0.0f) state.v[i] = 0.0f;
                 }
-            }
-            for (int i = 0; i < Columns; ++i) {
-                const float dh = -(flux[i + 1] - flux[i]) / dx * h;
-                state.h[i] = std::max(0.0f, state.h[i] + dh);
-                state.rise[i] = dh / h;
-            }
-            // Чуть сгладить рябь в один столбец — без неё поверхность зубчатая; объём не меняется.
-            float prev = state.h[0];
-            for (int i = 0; i < Columns; ++i) {
-                const float here = state.h[i];
-                const float next = i + 1 < Columns ? state.h[i + 1] : here;
-                state.h[i] = here + 0.02f * (prev + next - 2.0f * here);
-                prev = here;
             }
         }
 
-        inline void moveDrops(float h, float gx, float gy, float width, float height, float dx) {
-            for (int i = 0; i < state.dropCount;) {
-                Drop& d = state.drops[i];
-                d.vx += gx * h;
-                d.vy += gy * h;
-                d.x += d.vx * h;
-                d.y += d.vy * h;
-                if (d.x < d.r) { d.x = d.r; d.vx = -d.vx * 0.5f; }
-                if (d.x > width - d.r) { d.x = width - d.r; d.vx = -d.vx * 0.5f; }
-                if (d.y < d.r) { d.y = d.r; d.vy = -d.vy * 0.5f; }
-                int col = static_cast<int>(d.x / dx);
-                col = col < 0 ? 0 : col >= Columns ? Columns - 1 : col;
-                // Упала обратно в воду (или на дно) — её нет.
-                if (d.y >= height - state.h[col] || d.y >= height - d.r) {
-                    state.drops[i] = state.drops[--state.dropCount];
-                    continue;
+        inline int columnAt(float x, float dx) {
+            const int col = static_cast<int>(x / dx);
+            return col < 0 ? 0 : col >= Columns ? Columns - 1 : col;
+        }
+
+        inline void addBubble(float x, float y, float dx) {
+            if (state.particleCount >= MaxParticles) return;
+            const int col = columnAt(x, dx);
+            if (state.h[col] < 24.0f) return;
+            Particle& p = state.particles[state.particleCount++];
+            p.bubble = true;
+            p.r = 1.5f + 2.3f * random01();
+            p.x = x;
+            p.y = y;
+            p.vx = 0.0f;
+            p.vy = 0.0f;
+            p.phase = 6.2831f * random01();
+        }
+
+        inline void moveParticles(float h, float gx, float gy, float width, float height, float dx) {
+            const float glen = std::max(1.0f, std::sqrt(gx * gx + gy * gy));
+            for (int i = 0; i < state.particleCount;) {
+                Particle& p = state.particles[i];
+                const int col = columnAt(p.x, dx);
+                const float surface = height - state.h[col];
+                if (p.bubble) {
+                    // Пузырёк всплывает против тяжести и виляет; у поверхности лопается и чуть качает воду.
+                    p.phase += h * 5.0f;
+                    const float speed = 36.0f + 9.0f * p.r;
+                    const float tx = -gx / glen * speed + std::cos(p.phase) * 12.0f, ty = -gy / glen * speed;
+                    const float k = std::min(1.0f, 4.0f * h);
+                    p.vx += (tx - p.vx) * k;
+                    p.vy += (ty - p.vy) * k;
+                    p.x += p.vx * h;
+                    p.y += p.vy * h;
+                    if (p.x < p.r) p.x = p.r;
+                    if (p.x > width - p.r) p.x = width - p.r;
+                    if (p.y > height - p.r) p.y = height - p.r;
+                    if (p.y - p.r <= surface || state.h[col] < 2.0f * p.r) {
+                        state.v[col] -= 30.0f;
+                        state.particles[i] = state.particles[--state.particleCount];
+                        continue;
+                    }
+                } else {
+                    p.vx += gx * h;
+                    p.vy += gy * h;
+                    p.x += p.vx * h;
+                    p.y += p.vy * h;
+                    if (p.x < p.r) { p.x = p.r; p.vx = -p.vx * 0.5f; }
+                    if (p.x > width - p.r) { p.x = width - p.r; p.vx = -p.vx * 0.5f; }
+                    if (p.y < p.r) { p.y = p.r; p.vy = -p.vy * 0.5f; }
+                    // Упала обратно в воду — её нет, вода чуть вздрагивает.
+                    if (p.vy > 0.0f && (p.y >= surface || p.y >= height - p.r)) {
+                        state.v[col] -= 0.08f * p.vy;
+                        state.particles[i] = state.particles[--state.particleCount];
+                        continue;
+                    }
                 }
                 ++i;
             }
         }
 
+        // Брызги — с гребней, что быстро идут вверх.
         inline void spray(float width, float height, float dx) {
-            for (int i = 0; i < Columns && state.dropCount < MaxDrops; ++i) {
-                if (state.rise[i] < 420.0f || state.h[i] < 4.0f || random01() > 0.22f) continue;
-                Drop& d = state.drops[state.dropCount++];
-                d.r = 1.8f + 1.8f * random01();
+            for (int i = 0; i < Columns && state.particleCount < MaxParticles; ++i) {
+                if (state.v[i] < 240.0f || state.h[i] < 4.0f || random01() > 0.15f) continue;
+                Particle& d = state.particles[state.particleCount++];
+                d.bubble = false;
+                d.r = 1.6f + 1.6f * random01();
                 d.x = (static_cast<float>(i) + random01()) * dx;
                 d.y = height - state.h[i] - d.r - 1.0f;
-                d.vx = 0.5f * (state.u[i] + state.u[i + 1]) + (random01() - 0.5f) * 90.0f;
-                d.vy = -std::min(0.7f * state.rise[i], 1100.0f) - 140.0f * random01();
+                d.vx = (random01() - 0.5f) * 120.0f + state.slopeSpeed * 60.0f;
+                d.vy = -std::min(0.9f * state.v[i], 900.0f) - 120.0f * random01();
+                d.phase = 0.0f;
                 if (d.x < d.r) d.x = d.r;
                 if (d.x > width - d.r) d.x = width - d.r;
             }
         }
 
-        inline void draw(gfx::Renderer* renderer, float width, float height, float dx) {
+        // Видеочип: высоты, частицы, время — шейдер стекла нарисует воду сам.
+        inline void sendToGpu(float strength, float dx) {
+            float data[4 + 4 + Columns + MaxParticles * 4] = {};
+            data[0] = strength;
+            data[1] = state.time;
+            data[2] = dx;
+            data[3] = static_cast<float>(state.particleCount);
+            data[4] = state.gx;
+            data[5] = state.gy;
+            for (int i = 0; i < Columns; ++i) data[8 + i] = state.h[i];
+            for (int i = 0; i < state.particleCount; ++i) {
+                float* p = data + 8 + Columns + i * 4;
+                p[0] = state.particles[i].x;
+                p[1] = state.particles[i].y;
+                p[2] = state.particles[i].r;
+                p[3] = state.particles[i].bubble ? 1.0f : 0.0f;
+            }
+            ryzGlassSetWater(data, static_cast<u32>(sizeof(data) / sizeof(float)));
+        }
+
+        // Без стекла: вода на процессоре — тело, кромка, частицы.
+        inline void drawCpu(gfx::Renderer* renderer, float width, float height, float dx) {
             static float surface[1280];
             const s32 pixels = std::min<s32>(static_cast<s32>(width), 1280);
             float top = height;
-            auto depth = [](int k) { return state.h[k < 0 ? 0 : k >= Columns ? Columns - 1 : k]; };
+            auto at = [](int k) { return state.h[k < 0 ? 0 : k >= Columns ? Columns - 1 : k]; };
             for (s32 x = 0; x < pixels; ++x) {
-                // Catmull-Rom по серединам столбцов — поверхность гладкая, без изломов.
                 const float p = (static_cast<float>(x) + 0.5f) / dx - 0.5f;
                 const int i = static_cast<int>(std::floor(p));
                 const float t = p - static_cast<float>(i);
-                const float p0 = depth(i - 1), p1 = depth(i), p2 = depth(i + 1), p3 = depth(i + 2);
+                const float p0 = at(i - 1), p1 = at(i), p2 = at(i + 1), p3 = at(i + 2);
                 float d = p1 + 0.5f * t * (p2 - p0 + t * (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3 + t * (3.0f * (p1 - p2) + p3 - p0)));
                 if (d < 0.0f) d = 0.0f;
                 surface[x] = height - d;
@@ -15341,12 +15583,13 @@ namespace tsl {
                 renderer->drawWater(surface, pixels, top, gfx::Renderer::a({ 0x4, 0xA, 0xF, 0x6 }),
                                     gfx::Renderer::a({ 0x1, 0x4, 0xB, 0x9 }), gfx::Renderer::a({ 0xB, 0xE, 0xF, 0xC }),
                                     gfx::Renderer::a({ 0x8, 0xD, 0xF, 0x5 }));
-            const Color drop = gfx::Renderer::a({ 0xC, 0xF, 0xF, 0xB });
-            for (int i = 0; i < state.dropCount; ++i)
-                renderer->drawSoftCircle(state.drops[i].x, state.drops[i].y, state.drops[i].r, drop);
+            const Color drop = gfx::Renderer::a({ 0xC, 0xF, 0xF, 0xB }), bubble = gfx::Renderer::a({ 0xD, 0xF, 0xF, 0x6 });
+            for (int i = 0; i < state.particleCount; ++i)
+                renderer->drawSoftCircle(state.particles[i].x, state.particles[i].y, state.particles[i].r,
+                                         state.particles[i].bubble ? bubble : drop);
         }
 
-        // Окно прячется: датчик больше не нужен, следующий показ начнёт без скачка времени.
+        // Окно прячется: датчики больше не нужны (встроенный — соседу), следующий показ начнёт без скачка времени.
         inline void pause() {
             stopSensor();
             state.lastTick = 0;
@@ -15354,7 +15597,6 @@ namespace tsl {
             state.edgeValid = false;
             state.touching = false;
             state.reported = false;
-            state.staleTries = 0;
         }
 
         inline void shutdown() {
@@ -15371,13 +15613,13 @@ namespace tsl {
                 state.volume = target;
                 for (int i = 0; i < Columns; ++i) state.h[i] = Fill[lv] * height;
             }
-            // Воды нет и не наливают — ни датчика, ни отрисовки.
+            // Воды нет и не наливают — ни датчиков, ни отрисовки.
             if (lv == 0 && state.volume < 0.5f * static_cast<float>(Columns)) {
                 if (state.volume != 0.0f) {
                     state.volume = 0.0f;
-                    for (int i = 0; i < Columns; ++i) state.h[i] = 0.0f;
-                    for (int i = 0; i <= Columns; ++i) state.u[i] = 0.0f;
-                    state.dropCount = 0;
+                    for (int i = 0; i < Columns; ++i) state.h[i] = state.v[i] = 0.0f;
+                    state.slope = state.slopeSpeed = 0.0f;
+                    state.particleCount = 0;
                 }
                 stopSensor();
                 state.lastTick = 0;
@@ -15389,90 +15631,74 @@ namespace tsl {
             state.lastTick = now;
             if (dt > 0.05f) dt = 0.05f;   // окно стояло — не догонять
             if (showStart) state.shownTick = now;
+            state.time += dt;
+            if (state.time > 1000.0f) state.time -= 1000.0f;
 
-            // Датчик: завести (не чаще раза в секунду); сменились контроллеры — заново.
+            // Датчики: Joy-Con — завести (не чаще раза в секунду); сменились контроллеры — заново. Встроенный датчик
+            // консоли — только у окна с кнопками, ничей — взять (не чаще раза в секунду), кнопки ушли — отдать.
             if (!state.started) {
                 if (!state.tryTick || armTicksToNs(now - state.tryTick) >= 1'000'000'000ULL) startSensor(now);
             } else if (armTicksToNs(now - state.styleCheckTick) >= 1'000'000'000ULL) {
                 state.styleCheckTick = now;
                 if (styles() != state.styleKey) stopSensor();
             }
-            float gx = 0.0f, gy = 1.0f;   // данных нет — вода лежит ровно
+            const bool wantConsole = state.started && state.handheld && dock::hasButtons();
+            if (state.consoleReady && !wantConsole) {
+                releaseConsole();
+            } else if (!state.consoleReady && wantConsole &&
+                       (!state.consoleTryTick || armTicksToNs(now - state.consoleTryTick) >= 1'000'000'000ULL)) {
+                acquireConsole(now);
+            }
+            float gx = 0.0f, gy = 1.0f;   // данных нет — гладь по горизонту окна
+            float fastX = 0.0f, fastY = 0.0f;
             HidVector raw{};
-            bool fresh = false;
-            if (state.started && readSensor(raw, fresh)) {
-                if (fresh) {
-                    state.lastFreshTick = now;
-                    const bool same = raw.x == state.lastRaw.x && raw.y == state.lastRaw.y && raw.z == state.lastRaw.z;
-                    state.sameCount = same ? state.sameCount + 1 : 0;
-                    state.lastRaw = raw;
-                } else if (armTicksToNs(now - state.lastFreshTick) > 500'000'000ULL) {
-                    stopSensor();   // выборки встали (датчик остановил другой процесс с тем же aruid) — заново
-                    state.tryTick = 0;
+            if (state.started && readMotion(now, raw)) {
+                // Знак осей: консоль держат вертикально экраном к себе — тяжесть вниз по экрану. До этого — как у покоя
+                // (0, 0, -1): ускорение читается направлением тяжести.
+                const float ax = std::fabs(raw.x), ay = std::fabs(raw.y), az = std::fabs(raw.z);
+                if (!state.sign && state.handheld && ay > 0.6f && ay > ax && ay > az) {
+                    state.sign = raw.y > 0.0f ? 1 : -1;
+                    dock::log("water: the console is upright, axis sign %d", state.sign);
                 }
-                if (state.sameCount >= 40) {
-                    // Живой датчик шумит в последних знаках; одно и то же 40 выборок подряд — данных нет.
-                    if (state.staleTries < 3) {
-                        ++state.staleTries;
-                        dock::log("water: motion data stays at x=%.2f y=%.2f z=%.2f, access and sensor again (%d)",
-                                  static_cast<double>(raw.x), static_cast<double>(raw.y), static_cast<double>(raw.z),
-                                  state.staleTries);
-                        stopSensor();
-                        state.tryTick = 0;
-                    }
-                    state.sameCount = 0;
-                } else if (state.sameCount < 8) {
-                    // Знак осей: консоль держат вертикально экраном к себе — тяжесть вниз по экрану. До этого — как у покоя
-                    // (0, 0, -1): ускорение читается направлением тяжести.
-                    const float ax = std::fabs(raw.x), ay = std::fabs(raw.y), az = std::fabs(raw.z);
-                    if (!state.sign && state.handheld && ay > 0.6f && ay > ax && ay > az) {
-                        state.sign = raw.y > 0.0f ? 1 : -1;
-                        dock::log("water: the console is upright, axis sign %d", state.sign);
-                    }
-                    const float s = state.sign ? static_cast<float>(state.sign) : -1.0f;
-                    if (!state.slowValid) {
-                        state.slowX = raw.x;
-                        state.slowY = raw.y;
-                        state.slowValid = true;
-                    }
-                    const float k = std::min(1.0f, dt * 5.0f);   // наклон — за ~0,2 с, тряска — сразу
-                    state.slowX += (raw.x - state.slowX) * k;
-                    state.slowY += (raw.y - state.slowY) * k;
-                    const float tiltY = s * state.slowY;
-                    // Уклон воды — не круче ~51°: столбцы не держат воду выше окна (модель без потолка).
-                    const float tiltCap = 1.25f * std::max(state.handheld ? tiltY : 1.0f, 0.2f);
-                    const float tiltX = std::clamp(-s * state.slowX, -tiltCap, tiltCap);
-                    const float shakeX = -s * (raw.x - state.slowX) * 1.6f, shakeY = s * (raw.y - state.slowY) * 1.6f;
-                    gx = tiltX + shakeX;
-                    // Контроллер держат лёжа: вниз — всегда низ экрана, наклон вбок гонит воду.
-                    gy = (state.handheld ? tiltY : 1.0f) + shakeY;
-                    if (!state.reported && armTicksToNs(now - state.shownTick) >= 1'000'000'000ULL) {
-                        state.reported = true;
-                        dock::log("water: accel x=%.2f y=%.2f z=%.2f g, on screen x=%.2f y=%.2f, axis sign %d",
-                                  static_cast<double>(raw.x), static_cast<double>(raw.y), static_cast<double>(raw.z),
-                                  static_cast<double>(gx), static_cast<double>(gy), state.sign);
-                    }
+                const float s = state.sign ? static_cast<float>(state.sign) : -1.0f;
+                if (!state.slowValid) {
+                    state.slowX = raw.x;
+                    state.slowY = raw.y;
+                    state.slowValid = true;
+                }
+                const float k = std::min(1.0f, dt * 5.0f);   // наклон — за ~0,2 с, рывок — сразу
+                state.slowX += (raw.x - state.slowX) * k;
+                state.slowY += (raw.y - state.slowY) * k;
+                const float tiltY = state.handheld ? s * state.slowY : 1.0f;   // контроллер держат лёжа: низ — низ экрана
+                gx = -s * state.slowX;
+                gy = tiltY;
+                fastX = -s * (raw.x - state.slowX);
+                fastY = s * (raw.y - state.slowY);
+                if (!state.reported && armTicksToNs(now - state.shownTick) >= 1'000'000'000ULL) {
+                    state.reported = true;
+                    dock::log("water: accel x=%.2f y=%.2f z=%.2f g, on screen x=%.2f y=%.2f, axis sign %d",
+                              static_cast<double>(raw.x), static_cast<double>(raw.y), static_cast<double>(raw.z),
+                              static_cast<double>(gx), static_cast<double>(gy), state.sign);
                 }
             }
-            // Окно тащат: вода в нём отстаёт от его рывков.
+            // Окно тащат: вода в нём отстаёт от его рывков — как от рывка консоли.
             {
                 const float edge = static_cast<float>(static_cast<s32>(ult::layerEdge));
                 if (state.edgeValid && dt > 0.0f) {
                     const float speed = (edge - state.lastEdge) / dt;
                     const float accel = (speed - state.edgeSpeed) / dt;
                     state.edgeSpeed = speed;
-                    float drag = -accel / Gravity;
-                    drag = drag < -3.0f ? -3.0f : drag > 3.0f ? 3.0f : drag;
-                    gx += drag;
+                    fastX += std::clamp(-accel / Gravity, -3.0f, 3.0f);
                 } else {
                     state.edgeSpeed = 0.0f;
                 }
                 state.lastEdge = edge;
                 state.edgeValid = true;
             }
-            // Вода всегда «на дне» окна: модель по столбцам, лить вверх ей некуда.
-            if (gy < 0.2f) gy = 0.2f;
-            // Палец в воде: касание — ямка, ведение — вода идёт за пальцем.
+            if (gy < 0.2f) gy = 0.2f;   // вода всегда «на дне» окна: модель по столбцам, лить вверх некуда
+            state.gx = gx + fastX;
+            state.gy = gy + fastY;
+            // Палец в воде: касание — ямка и пузырьки, ведение — волна идёт за пальцем.
             {
                 const auto& touch = ult::currentTouchState;
                 bool inWater = false;
@@ -15480,18 +15706,19 @@ namespace tsl {
                     const float fx = static_cast<float>(touch.touches[0].x) - static_cast<float>(static_cast<s32>(ult::layerEdge));
                     const float fy = static_cast<float>(touch.touches[0].y);
                     if (fx >= 0.0f && fx < width) {
-                        int col = static_cast<int>(fx / dx);
-                        col = col < 0 ? 0 : col >= Columns ? Columns - 1 : col;
+                        const int col = columnAt(fx, dx);
                         if (fy >= height - state.h[col] - 24.0f && state.h[col] > 1.0f) {
                             inWater = true;
-                            if (!state.touching) {
-                                if (col > 0) state.u[col] -= 260.0f;
-                                if (col + 1 < Columns) state.u[col + 1] += 260.0f;
-                            } else {
-                                const float push = 0.25f * (fx - state.touchX) / dt;
-                                if (col > 0) state.u[col] += push;
-                                if (col + 1 < Columns) state.u[col + 1] += push;
+                            const float move = state.touching ? (fx - state.touchX) : 0.0f;
+                            for (int c = std::max(0, col - 4); c <= std::min(Columns - 1, col + 4); ++c) {
+                                const float w = std::exp(-0.35f * static_cast<float>((c - col) * (c - col)));
+                                state.v[c] -= (state.touching ? 0.0f : 260.0f) * w + std::fabs(move) * 6.0f * w;
                             }
+                            if (!state.touching)
+                                for (int b = 0; b < 3; ++b)
+                                    addBubble(fx + (random01() - 0.5f) * 10.0f, std::max(fy, height - state.h[col] + 8.0f) + 6.0f * random01(), dx);
+                            else if (std::fabs(move) > 6.0f && random01() < 0.3f)
+                                addBubble(fx, std::max(fy, height - state.h[col] + 8.0f), dx);
                             state.touchX = fx;
                         }
                     }
@@ -15499,20 +15726,43 @@ namespace tsl {
                 state.touching = inWater;
             }
             if (dt > 0.0f) {
-                const int steps = std::min(20, static_cast<int>(dt / 0.003f) + 1);
-                const float h = dt / static_cast<float>(steps);
-                for (int i = 0; i < steps; ++i) {
-                    step(h, gx * Gravity, gy * Gravity, dx);
-                    moveDrops(h, gx * Gravity, gy * Gravity, width, height, dx);
+                // Пузырьки со дна: по одному примерно раз в 0,7 с, от тряски — стайкой.
+                const float shake = std::fabs(fastX) + std::fabs(fastY);
+                state.bubbleClock += dt * (1.0f + 6.0f * std::min(shake, 2.0f));
+                while (state.bubbleClock > 0.7f) {
+                    state.bubbleClock -= 0.7f * (0.6f + 0.8f * random01());
+                    addBubble(width * random01(), height - 4.0f - 2.0f * random01(), dx);
                 }
-                spray(width, height, dx);
-                // Наливается и уходит плавно; заодно поправка счёта (объём держится точно).
+                // Наклон глади: догоняет горизонт (жёсткость 12, затухание 0,8 — вода плещется несколько секунд),
+                // рывок вбок толкает его; рывок вверх-вниз — рябь по всей глади.
+                const float slopeTarget = std::clamp(gx / std::max(gy, 0.2f), -1.25f, 1.25f);
+                const int steps = std::min(24, static_cast<int>(dt * 240.0f) + 1);
+                const float h = dt / static_cast<float>(steps);
+                state.slopeSpeed += fastX * 8.0f * dt;
+                for (int i = 0; i < Columns; ++i)
+                    state.v[i] += fastY * 260.0f * std::sin(static_cast<float>(i) * 0.9f + state.time * 7.0f) * dt;
+                for (int i = 0; i < steps; ++i) {
+                    state.slopeSpeed += (12.0f * (slopeTarget - state.slope) - 0.8f * state.slopeSpeed) * h;
+                    state.slope = std::clamp(state.slope + state.slopeSpeed * h, -1.4f, 1.4f);
+                }
+                // Наливается и уходит плавно.
                 state.volume += (target - state.volume) * std::min(1.0f, dt * 2.5f);
                 if (std::fabs(target - state.volume) < 0.5f) state.volume = target;
+                const float levelMid = levelFor(state.slope, dx);
+                for (int i = 0; i < steps; ++i) {
+                    stepSurface(h, dx, levelMid);
+                    moveParticles(h, state.gx * Gravity, state.gy * Gravity, width, height, dx);
+                }
+                spray(width, height, dx);
+                // Поправка счёта: объём держится точно.
                 const float add = (state.volume - total()) / static_cast<float>(Columns);
                 for (int i = 0; i < Columns; ++i) state.h[i] = std::max(0.0f, state.h[i] + add);
             }
-            draw(renderer, width, height, dx);
+            // Стекло на видеочипе — воду рисует его шейдер; иначе — процессор.
+            if (ryzGlassSetWater && renderer->onGpu())
+                sendToGpu(gfx::Renderer::s_opacity, dx);
+            else
+                drawCpu(renderer, width, height, dx);
         }
     }
 
@@ -19252,6 +19502,7 @@ namespace tsl {
             // PSC-поллер сна не запускается (см. выше) — останавливать нечего.
             
             // Cleanup overlay resources
+            dock::announceHandoff(!nextOverlayName.empty());   // следующий оверлей встанет здесь же — кнопки ему
             dock::clearOwn();
             hlp::requestForeground(false);
             overlay->exitScreen();
