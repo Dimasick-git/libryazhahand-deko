@@ -20,6 +20,7 @@
 
 
 #include <tesla.hpp>
+#include <theme_snapshot.hpp>
 
 // ---------------------------------------------------------------------------
 // usingLNY2 — defined here, not in the header.
@@ -2007,3 +2008,72 @@ void addInfoTable(List* list, std::initializer_list<InfoField> fields) {
 } // namespace elm
 
 } // namespace tsl
+
+#if IS_LAUNCHER_DIRECTIVE
+// Тема меню — панели sys-quick: снимок цветов и флагов (theme_snapshot.hpp) в два файла по очереди; sys-quick берёт
+// целый файл с большим номером (sequence — такты с загрузки).
+extern "C" void ryzNativeThemePublish(void) {
+    using namespace ryz_native_theme;
+    static Snapshot previous{};
+    static bool saved = false;
+    static bool bothWritten = false;   // в этом сеансе оба файла уже переписаны (у прошлого сеанса номер больше)
+    static u64 lastPoll = 0;
+    const u64 now = armGetSystemTick();
+    if (lastPoll && armTicksToNs(now-lastPoll) < 250'000'000) return;
+    lastPoll = now;
+    auto rgba = [](tsl::Color c) -> uint32_t {
+        return uint32_t(c.r*17) | (uint32_t(c.g*17)<<8) | (uint32_t(c.b*17)<<16) | (uint32_t(c.a*17)<<24);
+    };
+    Snapshot s{};
+    s.magic=Magic; s.version=Version; s.bytes=sizeof(s);
+    s.flags=(ult::useSwitch2Style ? Switch2 : 0) | (ryzGlassIsEnabled && ryzGlassIsEnabled() ? GpuBlur : 0);
+    auto bg=tsl::defaultBackgroundColor;
+    bg.a=tsl::defaultBackgroundAlpha;
+    const tsl::Color colors[Count]={
+        bg,tsl::tableBGColor,tsl::defaultTextColor,tsl::offTextColor,tsl::headerTextColor,
+        tsl::separatorColor,tsl::clickColor,tsl::selectionBGColor,tsl::selectedTextColor,
+        tsl::trackBarFullColor,tsl::trackBarEmptyColor,tsl::trackBarSliderColor,tsl::trackBarSliderBorderColor,
+        ult::useSwitch2Style ? tsl::s2HighlightColor1 : tsl::highlightColor1,
+        ult::useSwitch2Style ? tsl::s2HighlightColor2 : tsl::highlightColor2,
+        ult::useSwitch2Style ? tsl::s2HighlightColor3 : tsl::highlightColor3,
+        ult::useSwitch2Style ? tsl::s2HighlightColor4 : tsl::highlightColor4,
+        tsl::s2HighlightColor3Deep,tsl::s2HighlightColor4Deep,
+        tsl::s2TableBorderColor1,tsl::s2TableBorderColor2,tsl::s2TableBorderColor3,tsl::s2TableBorderColor4,
+        tsl::s2ToggleOnColor,tsl::s2ToggleOffColor,tsl::s2ToggleCircleColor,
+        tsl::s2RadioRingColor,tsl::s2RadioInnerColor,tsl::s2RadioSelectedColor
+    };
+    for (unsigned i=0;i<Count;++i) s.colors[i]=rgba(colors[i]);
+    if (saved && s.flags==previous.flags && std::memcmp(s.colors,previous.colors,sizeof(s.colors))==0) return;
+    // Та же тема уже на карте (её оставил прошлый запуск меню) — не переписывать оба файла при каждом запуске.
+    if (!saved) {
+        Snapshot newest{};
+        bool have=false;
+        for (unsigned slot=0; slot<2; ++slot) {
+            Snapshot onCard{};
+            if (FILE* file=std::fopen(slot ? "sdmc:/config/ryazhahand/sys-quick-theme.1.bin" : "sdmc:/config/ryazhahand/sys-quick-theme.0.bin","rb")) {
+                const bool complete=std::fread(&onCard,1,sizeof(onCard),file)==sizeof(onCard);
+                std::fclose(file);
+                if (complete && valid(onCard) && (!have || onCard.sequence>newest.sequence)) { newest=onCard; have=true; }
+            }
+        }
+        if (have && newest.flags==s.flags && std::memcmp(newest.colors,s.colors,sizeof(s.colors))==0) {
+            previous=newest;
+            saved=true;
+            return;
+        }
+    }
+    s.sequence=now; s.checksum=checksum(s);
+    auto writeSlot = [&](unsigned slot) {
+        const char* path=slot ? "sdmc:/config/ryazhahand/sys-quick-theme.1.bin" : "sdmc:/config/ryazhahand/sys-quick-theme.0.bin";
+        FILE* file=std::fopen(path,"wb");
+        if (!file) return false;
+        const bool complete=std::fwrite(&s,1,sizeof(s),file)==sizeof(s);
+        const bool closed=std::fclose(file)==0;
+        return complete && closed;
+    };
+    // Пока оба файла в этом сеансе не переписаны, у старого номер больше нового — переписываются оба. Не записалось
+    // (файл держит читатель) — повтор на следующем опросе.
+    const bool written=bothWritten ? writeSlot(unsigned(now&1)) : (writeSlot(0) && writeSlot(1));
+    if (written) { previous=s; saved=true; bothWritten=true; }
+}
+#endif

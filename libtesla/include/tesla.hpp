@@ -447,6 +447,11 @@ inline bool requiresLNY2 = false;
 // RGBA4444. Видеочип перестал выводить кадры — ryzGpuBegin отдаёт nullptr, окно уже отпущено, Renderer снова создаёт
 // буфер libnx.
 extern "C" {
+    // Меню Ryzhand (IS_LAUNCHER_DIRECTIVE, tesla.cpp): тема — панели sys-quick (sys-quick-theme.0/1.bin, мост
+    // theme_snapshot.hpp). Зовётся в начале кадра; сама опрашивает тему раз в 250 мс и пишет, только когда та сменилась.
+    void ryzNativeThemePublish(void) __attribute__((weak));
+    // libglass: включено ли сейчас «Размытие GPU» — флаг GpuBlur в теме для sys-quick.
+    bool ryzGlassIsEnabled(void) __attribute__((weak));
     // В начале tsl::loop, до первого nvInitialize: запас памяти видеочипа и nvdrv.
     void ryzGpuConfigure(void) __attribute__((weak));
     // layerRect: экранная координата (0..1) угла слоя и её шаг на пиксель буфера.
@@ -8510,6 +8515,9 @@ namespace tsl {
              * @warning Don't call this more than once before calling \ref endFrame
              */
             inline void startFrame() {
+            #if IS_LAUNCHER_DIRECTIVE
+                if (ryzNativeThemePublish) ryzNativeThemePublish();   // тема — панели sys-quick
+            #endif
             #if IS_STATUS_MONITOR_DIRECTIVE
                 // Frame limiter: wait before the frame is drawn rather than before it's presented,
                 // so what's shown is one interval fresher.
