@@ -1,6 +1,6 @@
 # Libryazha
 
-**Libryazha** is a utility module within [Libryazhahand](../README.md) providing C++ headers for Nintendo Switch Tesla overlays. It is source-compatible with `libultra` from the upstream `ppkantorski/libryazhahand` but remaps the runtime namespace to `ryazhahand`.
+**Libryazha** is a utility module within [Libryazhahand](../README.md) providing C++ headers for Nintendo Switch Tesla overlays. It is source-compatible with `libultra` from the upstream `ppkantorski/libultrahand` but remaps the runtime namespace to `ryazhahand`.
 
 ---
 
@@ -25,4 +25,4 @@
 
 ### Лицензия
 
-Распространяется под лицензией **GPL-2.0**. Унаследовано от libryazhahand.
+Распространяется под лицензией **GPL-2.0**. Унаследовано от libultrahand. Copyright © 2023-2026 ppkantorski.

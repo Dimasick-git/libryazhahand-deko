@@ -1,12 +1,12 @@
 # Libryazhahand
 
-**Libryazhahand** is a high-performance Tesla overlay library for Nintendo Switch homebrew. It is a source-compatible fork of [libryazhahand](https://github.com/ppkantorski/libryazhahand) with a customized runtime configuration namespace (`/config/ryazhahand/`). Key features include PNG wallpaper support via libpng, an optimized audio pipeline with silent buffer priming to eliminate input lag, and enhanced UI primitives.
+**Libryazhahand** is a high-performance Tesla overlay library for Nintendo Switch homebrew. It is a source-compatible fork of [libultrahand](https://github.com/ppkantorski/libultrahand) with a customized runtime configuration namespace (`/config/ryazhahand/`). Key features include PNG wallpaper support via libpng, an optimized audio pipeline with silent buffer priming to eliminate input lag, and enhanced UI primitives.
 
 ---
 
 ## Описание
 
-**Libryazhahand** — это специализированная библиотека для создания оверлеев (Tesla) на Nintendo Switch. Она является форком [libryazhahand](https://github.com/ppkantorski/libryazhahand) и оптимизирована для использования в экосистеме Ryazhenka.
+**Libryazhahand** — это специализированная библиотека для создания оверлеев (Tesla) на Nintendo Switch. Она является форком [libultrahand](https://github.com/ppkantorski/libultrahand) и оптимизирована для использования в экосистеме Ryazhenka.
 
 ### Особенности именования
 
@@ -51,4 +51,6 @@ LIBDIRS += $(CURDIR)/lib/libryazhahand
 Проект распространяется под лицензией **GPL-2.0**. Подробности в файле `LICENSE`.
 История лицензий апстрима сохранена в `SUB_LICENSE`.
 
-**Авторы:** ppkantorski (upstream Ryzhand), WerWolv (libtesla), Dimasick-git (Libryazhahand fork).
+**Авторы:** ppkantorski (upstream libultrahand / Ultrahand), WerWolv (libtesla), Dimasick-git (Libryazhahand fork).
+
+Copyright © 2023–2026 ppkantorski. Modifications © 2023–2026 Dimasick-git.

@@ -9,7 +9,7 @@
  *   on the Nintendo Switch.
  *
  *   For the latest updates and contributions, visit the project's GitHub repository:
- *   GitHub Repository: https://github.com/ppkantorski/Ryzhand-Overlay
+ *   GitHub Repository: https://github.com/ppkantorski/Ultrahand-Overlay
  *
  *   Note: This notice is integral to the project's documentation and must not be 
  *   altered or removed.
@@ -657,8 +657,6 @@ namespace ult {
 
     u32 layerEdge = 0;
 
-    // (Старое u32 holdDurationMs = 3000 удалено. Используем u64-версию ниже
-    // от PR #309 backport. Дубль ломал сборку.)
     bool useRightAlignment = false;
     bool useSwipeToOpen = true;
     bool useTextBorder = true;  // thin black ring around all text but the banner logo (Theme Settings > Text Border)
@@ -681,8 +679,7 @@ namespace ult {
     bool useExitSound       = true;
     bool useWallSound       = true;
 
-    // PR #309 backport: 4 сек -- то самое значение, что было захардкожено
-    // в processHold до этого PR. Overlay-side читает на каждом frame.
+    // Удержание A для команд с подтверждением, мс; оверлей читает каждый кадр.
     u64 holdDurationMs = 4000;
     bool useHapticFeedback = false;
     bool useButtonHaptics = false;
@@ -1067,7 +1064,6 @@ namespace ult {
     std::string LIBRYZHAND_VERSIONS;
     std::string GLASS_BLUR;
 
-    // Backported из vendored Ryzhand-Overlay.
     std::string TXT_READER;
     std::string NO_TXT_FILES_FOUND;
     std::string TEXT_COLOR;
@@ -1292,8 +1288,7 @@ namespace ult {
     
     // Raw RGBA8888 файл -> RGBA4444. Используется tesla.cpp'ом для
     // notification icons (32×32 raw .rgba файлы под NOTIFICATIONS_ICONS_PATH).
-    // Wallpaper больше не использует этот формат -- юзер кладёт *.png,
-    // libpng декодирует в loadWallpaperFile ниже.
+    // Обои — *.png, их декодирует libpng в loadWallpaperFile ниже.
     bool loadRGBA8888toRGBA4444(const std::string& filePath, u8* dst, size_t srcSize, const WallAdj* adj) {
         FILE* f = std::fopen(filePath.c_str(), "rb");
         if (!f) return false;
@@ -1362,9 +1357,7 @@ namespace ult {
     // не совпадают с (width × height), доступная область crop'ится из
     // верхнего-левого угла, остальное оставляется черным/прозрачным.
     //
-    // Заменил предыдущий raw-RGBA reader. Старый формат wallpaper.rgba
-    // (1290240 байт raw 448x720) больше не поддерживается -- если user
-    // ещё держит .rgba файл, переименуйте в .png через ImageMagick:
+    // Сырой wallpaper.rgba (448x720) не читается; перевести в .png:
     //     convert wallpaper.rgba -depth 8 -size 448x720 RGBA wallpaper.png
     static bool loadPngToRGBA4444(const std::string& filePath, u8* dst,
                                   s32 outWidth, s32 outHeight) {
@@ -2533,8 +2526,7 @@ namespace ult {
     bool limitedMemory = false;
 
     // ───── Default theme settings ─────────────────────────────────────
-    // Backported из vendored Ryzhand-Overlay -- набор дефолтных цветов
-    // темы, который overlay-launcher применяет при init темы.
+    // Дефолтные цвета темы, которые меню применяет при инициализации темы.
     std::map<const std::string, std::string> defaultThemeSettingsMap = {
         {"default_overlay_color", whiteColor},
         {"default_package_color", whiteColor},

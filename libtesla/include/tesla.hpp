@@ -10,7 +10,7 @@
  *   smooth execution and flexible customization of overlays within the project.
  *
  *   For the latest updates and contributions, visit the project's GitHub repository.
- *   (GitHub Repository: https://github.com/ppkantorski/Ryzhand-Overlay)
+ *   (GitHub Repository: https://github.com/ppkantorski/Ultrahand-Overlay)
  *
  *   Note: Please be aware that this notice cannot be altered or removed. It is a part
  *   of the project's documentation and must remain intact.
@@ -481,7 +481,7 @@ extern "C" {
     // кадр без размытия, фон темы как есть. Меню Ryzhand и системный апплет готовят видеочип и при выключенном размытии
     // (кадры через libnx, пока его не включат) — у них оно включается на лету; остальные оверлеи читают ключ при запуске.
     void ryzGlassSetEnabled(bool on) __attribute__((weak));
-    // Сила «Размытия GPU» на лету (ползунок; ключ glass_strength): 0 — выкл, 1..8, 5 — прежний вид. ryzGlassStrength —
+    // Сила «Размытия GPU» на лету (ползунок; ключ glass_strength): 0 — выкл, 1..8, 5 — по умолчанию. ryzGlassStrength —
     // какая сейчас (0 — выключено).
     void ryzGlassSetStrength(u8 strength) __attribute__((weak));
     u8 ryzGlassStrength(void) __attribute__((weak));
@@ -1431,8 +1431,8 @@ namespace tsl {
         inline char out[Capacity * sizeof(Line::text) + 64];
 
         // На карту — своим подключением к ней, не через «sdmc:» newlib: оверлей может сам отмонтировать «sdmc»
-        // (FPSLocker в exitServices, doWithSDCardHandle), и fclose после этого падает в _close_r — так упал второй
-        // загрузчик 20.11. fs у libnx — домен: подключение лишней сессии не занимает.
+        // (FPSLocker в exitServices, doWithSDCardHandle), и fclose после этого падает в _close_r.
+        // fs у libnx — домен: подключение лишней сессии не занимает.
         inline void writeFile(const char* path, const char* data, size_t size) {
             if (std::strncmp(path, "sdmc:", 5) == 0) path += 5;
             if (!sdOpen) {
@@ -10551,18 +10551,13 @@ namespace tsl {
         // Lock + flag для безопасного swap'а List items между фреймами.
         // Используется в overlay'ях когда нужно подменить контент списка
         // не из render-thread'а (например с handleInput при загрузке
-        // нового пакета). Backported из vendored Ryzhand-Overlay.
+        // нового пакета).
         // inline (C++17) -- одна общая копия между всеми TU's, включая
         // libtesla/source/tesla.cpp и main.cpp оверлея.
         //
-        // ВАЖНО: default = true. В vendored List::draw() ставил это в true
-        // на каждом кадре после рендера, но canonical-split tesla.cpp
-        // этой логики не несёт. Если оставить false по умолчанию --
-        // переход Overlays<->Packages не работает (handleInput читает
-        // и блокирует swap'ы). true означает "swap всегда разрешён";
-        // в худшем случае swap произойдёт mid-render = 1-кадровый
-        // визуальный glitch, не crash. Тот же эффект что у upstream
-        // libryazhahand где этого флага вообще нет.
+        // По умолчанию true: draw() флаг не взводит, и с false переход Overlays<->Packages
+        // не работал бы (handleInput ждёт разрешения). true — swap всегда разрешён; в худшем
+        // случае он попадёт посреди отрисовки — один кадр с огрехом, без падения.
         inline std::mutex s_safeToSwapMutex;
         inline std::atomic<bool> s_safeToSwap{true};
 
@@ -13144,8 +13139,8 @@ namespace tsl {
                     if (Element::getInputMode() == InputMode::Touch) [[likely]] {
                         m_clickAnimationProgress = 0;
                         // Нажатие — только если палец отпустили над пунктом. Перенос окна и отрыв пункта (tsl::dock)
-                        // отменяют касание отпусканием в (-1000, -1000), и раньше пункт жал клавишу по длительности
-                        // удержания: 0,5–1 с — Y (настройки оверлея), от 1 с — X (избранное).
+                        // отменяют касание отпусканием в (-1000, -1000): такое отпускание не жмёт клавишу по длительности
+                        // удержания (0,5–1 с — Y, настройки оверлея; от 1 с — X, избранное).
                         // A hold let go early: no click (the cursor is already on this item)
                         if (wasHolding) {
                             ult::shortTouchAndRelease.store(true, std::memory_order_release);
@@ -16864,13 +16859,12 @@ namespace tsl {
             
             virtual ~NamedStepTrackBarV2() {}
 
-            // FIX: NamedStepTrackBarV2 всегда работает в диапазоне [0..N-1]
+            // NamedStepTrackBarV2 всегда работает в диапазоне [0..N-1]
             // (m_minValue=0, m_maxValue=N-1). Базовый StepTrackBarV2::setProgress
-            // уходит в legacy 0..100 ветку, когда m_simpleCallback ещё не назначен:
+            // уходит в ветку 0..100, когда m_simpleCallback ещё не назначен:
             //   m_value = value * (100 / (numSteps-1))
             // что для нашего диапазона даёт значения в разы больше maxValue.
-            // Из-за этого ползунок визуально съезжает вправо после re-entry.
-            // Всегда используем index-based математику.
+            // Поэтому здесь всегда индекс шага.
             virtual void setProgress(u8 value) override {
                 value = std::min(value, u8(this->m_numSteps - 1));
                 this->m_index = value;
@@ -18490,8 +18484,8 @@ namespace tsl {
     // толкает наклон и пускает волны, палец делает ямку, перетаскивание окна раскачивает; пузырьки и брызги. Рисует воду
     // видеочип — шейдер стекла кладёт её между размытым кадром и интерфейсом; без стекла — процессор, проще.
     // Датчик: Joy-Con своему aruid даже с допуском hid:sys 505 отдают покой (0, 0, -1) — живые данные даёт встроенный
-    // датчик консоли (SevenSixAxisSensor). Он у hid один на систему: 27.11 его держали Ryzhand и sys-quick сразу, оба
-    // закрыли его почти одновременно — hid упал. Поэтому его держит одно окно — то, у которого кнопки.
+    // датчик консоли (SevenSixAxisSensor). Он у hid один на систему: два держателя, закрывающие его
+    // почти одновременно, роняют hid. Поэтому его держит одно окно — то, у которого кнопки.
     namespace water {
         inline constexpr int LevelCount = 4;
         inline constexpr float Fill[LevelCount] = { 0.0f, 0.25f, 1.0f / 3.0f, 0.5f };
@@ -19507,7 +19501,7 @@ namespace tsl {
         
         bool m_fadeInAnimationPlaying = false, m_fadeOutAnimationPlaying = false;
         u8 m_animationCounter = 0;
-        // Затухание — 3 кадра (было 5): окно видно уже со второго кадра, кнопки берёт раньше.
+        // Затухание — 3 кадра: окно видно уже со второго кадра, кнопки берёт раньше.
         static constexpr int MAX_ANIMATION_COUNTER = 3;
 
         bool m_shouldHide = false;

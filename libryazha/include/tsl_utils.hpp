@@ -12,7 +12,7 @@
  *   robust system interaction capabilities required for custom overlays.
  *
  *   For the latest updates and contributions, visit the project's GitHub repository:
- *   GitHub Repository: https://github.com/ppkantorski/Ryzhand-Overlay
+ *   GitHub Repository: https://github.com/ppkantorski/Ultrahand-Overlay
  *
  *   Note: This notice is integral to the project's documentation and must not be 
  *   altered or removed.
@@ -139,8 +139,6 @@ namespace ult {
     extern std::atomic<bool> internalTouchReleased;
     extern u32 layerEdge;
 
-    // (Объявление holdDurationMs переехало ниже -- u64, с PR #309 backport.
-    // Старая u32-версия удалена; conflict с дубликатом ломал сборку.)
     extern bool useRightAlignment;
     extern bool useSwipeToOpen;
     extern bool useTextBorder;   // thin black ring around all text but the banner logo (ini text_border)
@@ -159,20 +157,17 @@ namespace ult {
     extern bool silenceNotifications;
     extern bool useSoundEffects;
 
-    // Per-event sound toggles. Раньше был только общий useSoundEffects --
-    // "всё или ничего". Эти флаги позволяют гасить отдельные категории
-    // звуков. Все по умолчанию = true; downstream-overlay'и подключают
+    // Звуки по категориям (поверх общего useSoundEffects): каждую можно погасить
+    // отдельно. Все по умолчанию = true; downstream-overlay'и подключают
     // их к UI как угодно.
     extern bool useNavigationSound;
     extern bool useEnterSound;
     extern bool useExitSound;
     extern bool useWallSound;
 
-    // PR #309 backport: настраиваемая длительность hold-press для confirm
-    // действий. processHold в overlay-main делит elapsed на это
-    // значение, чтобы получить процент прогресса. Default 4000 = 4 сек
-    // (как было захардкожено раньше). Диапазон 500-5000 мс задаётся в
-    // UI overlay'я (Settings -> Input -> Hold Time).
+    // Длительность удержания для команд с подтверждением, мс: processHold меню делит
+    // на неё прошедшее время и получает процент. По умолчанию 4000; 500-5000 мс —
+    // в меню (Настройки -> Ввод -> Время удержания).
     extern u64 holdDurationMs;
     extern bool useHapticFeedback;
     extern bool useButtonHaptics;
@@ -585,8 +580,7 @@ namespace ult {
     extern std::string LIBRYZHAND_VERSIONS;
     extern std::string GLASS_BLUR;
 
-    // Backported из vendored Ryzhand-Overlay -- TXT-читалка + UI-настройки
-    // которые добавлялись там и были недоступны в base libryazhahand.
+    // Строки TXT-читалки и настроек меню, которых нет в апстриме.
     extern std::string TXT_READER;
     extern std::string NO_TXT_FILES_FOUND;
     extern std::string TEXT_COLOR;
@@ -792,7 +786,6 @@ namespace ult {
     // ───── Default theme settings ─────────────────────────────────────
     // Канонический набор всех theme-keys с дефолтными цветами. Используется
     // overlay'ями для init темы при первом запуске (initializeTheme).
-    // Backported из vendored Ryzhand-Overlay.
     extern std::map<const std::string, std::string> defaultThemeSettingsMap;
 
     // ───── Wallpaper color-filter API ─────────────────────────────────

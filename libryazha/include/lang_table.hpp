@@ -8,7 +8,7 @@
  *   variables, so it has no include guard and must not be included anywhere else.
  *
  *   For the latest updates and contributions, visit the project's GitHub repository:
- *   GitHub Repository: https://github.com/ppkantorski/Ryzhand-Overlay
+ *   GitHub Repository: https://github.com/ppkantorski/Ultrahand-Overlay
  *
  *   Note: This notice is integral to the project's documentation and must not be 
  *   altered or removed.

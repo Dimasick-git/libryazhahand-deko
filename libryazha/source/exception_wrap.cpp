@@ -17,7 +17,7 @@
  *
  *   Special thanks to @masagrator.
  *
- *   https://github.com/ppkantorski/Ryzhand-Overlay
+ *   https://github.com/ppkantorski/Ultrahand-Overlay
  *
  *  Licensed under GPLv2 + CC-BY-4.0
  *  Copyright (c) 2026 ppkantorski
