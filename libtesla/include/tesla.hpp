@@ -361,12 +361,14 @@ __attribute__((noinline)) static void triggerFeedbackImpl(
     signalFeedback();
 }
 // Steps made while a direction is held play the lighter hold sound.
+// (kRyzClassicNav: как в Ryzhand 2.5 — каждый шаг играет звук навигации, отдельного звука удержания нет.)
 inline void triggerNavigationFeedback() {
     triggerFeedbackImpl(triggerRumbleClick,
-        navHoldStep.load(std::memory_order_relaxed) ? triggerHoldSound : triggerNavigationSound, ult::useNavigationSound);
+        (!kRyzClassicNav && navHoldStep.load(std::memory_order_relaxed)) ? triggerHoldSound : triggerNavigationSound,
+        ult::useNavigationSound);
 }
 inline void triggerHoldStepFeedback() {   // held / dragged steps (list hold, trackbars)
-    triggerFeedbackImpl(triggerRumbleClick, triggerHoldSound, ult::useNavigationSound);
+    triggerFeedbackImpl(triggerRumbleClick, kRyzClassicNav ? triggerNavigationSound : triggerHoldSound, ult::useNavigationSound);
 }
 inline void triggerWallFeedback(bool doubleClick = false) { triggerFeedbackImpl(!doubleClick ? triggerRumbleClick : triggerRumbleDoubleClick, triggerWallSound, ult::useWallSound); }
 inline void triggerEnterFeedback()                        { triggerFeedbackImpl(triggerRumbleClick, triggerEnterSound, ult::useEnterSound); }
@@ -19722,6 +19724,25 @@ namespace tsl {
         
 
         void handleInput(u64 keysDown, u64 keysHeld, const HidTouchScreenState &rawTouchState, HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) {
+            // Ryzhand: биты направлений стика (HID выставляет их по порогу отклонения) у порога дребезжат. Нажатие
+            // через провал короче kRyzStickBounceNs — не новое: иначе каждый провал — шаг со звуком без задержки
+            // повтора. Удержание после провала идёт заново, с обычной задержкой.
+            if (ult::useStickNavigation) {
+                static constexpr u64 kRyzStickBounceNs = 60'000'000ULL;
+                static constexpr u64 kStickBits[8] = {
+                    HidNpadButton_StickLLeft, HidNpadButton_StickLUp, HidNpadButton_StickLRight, HidNpadButton_StickLDown,
+                    HidNpadButton_StickRLeft, HidNpadButton_StickRUp, HidNpadButton_StickRRight, HidNpadButton_StickRDown };
+                static u64 s_stickHeldNs[8] = {};
+                const u64 stickNow = ult::nowNs();
+                for (unsigned i = 0; i < 8; ++i) {
+                    const u64 bit = kStickBits[i];
+                    const bool recent = s_stickHeldNs[i] && stickNow - s_stickHeldNs[i] < kRyzStickBounceNs;
+                    if (keysHeld & bit) {
+                        if ((keysDown & bit) && recent) keysDown &= ~bit;   // дребезг, не новое нажатие
+                        s_stickHeldNs[i] = stickNow;
+                    }
+                }
+            }
             const u32 touchCount = rawTouchState.count;
             const HidTouchState &touchPos = rawTouchState.touches[0];
             // Tesla's gesture engine is intentionally single-pointer. Treat a
@@ -20257,7 +20278,7 @@ namespace tsl {
                         // Up / Down held in a list: the list's hold cursor instead of one step per
                         // repeat. Elements outside a list fall back to the repeats.
                         bool cursorHold = false;
-                        if (currentFocus && durationSincePress_ns >= kS2HoldEngageNs) {
+                        if (!kRyzClassicNav && currentFocus && durationSincePress_ns >= kS2HoldEngageNs) {
                             const int dir = heldUp ? -1 : (heldDown ? 1 : 0);
                             if (dir) {
                                 elm::Element* f = nullptr;
