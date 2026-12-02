@@ -36,7 +36,7 @@
 Для использования библиотеки в качестве субмодуля:
 
 ```bash
-git submodule add https://github.com/Dimasick-git/libryazhahand.git lib/libryazhahand
+git submodule add https://github.com/Dimasick-git/libryazhahand-deko.git lib/libryazhahand
 git submodule update --init --recursive
 ```
 
