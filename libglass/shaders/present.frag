@@ -3,10 +3,11 @@
 // Кадр оверлея: интерфейс Tesla (буфер RGBA4, texelFetch) поверх размытого кадра игры (backdrop). Фон уже собран и
 // размыт видеочипом (capture.frag, затем blur_down/blur_up) и покрывает ровно область панели — отсюда выборка по
 // gl_FragCoord/размер панели, одна, с линейной фильтрацией.
-// Вода в фоне (tsl::water) лежит между размытым кадром и интерфейсом: поверхность — по высотам столбцов, которые
-// насчитал процессор; под ней — размытый кадр с преломлением по уклону волны, поглощение света по глубине, отражение у
-// поверхности, каустика; поверхность — мягкая светлая кромка; брызги — капли-линзы, пузырьки — светлые кольца. Всё
-// сглажено по размеру пикселя (fwidth): тонкие линии на наклонной поверхности иначе идут лесенкой.
+// Вода в фоне (tsl::water) лежит между размытым кадром и интерфейсом: поверхность — по высотам воды (поток и рябь),
+// которые насчитал процессор; под ней — размытый кадр с преломлением по крутизне волн (против спокойной, наклонённой
+// глади), поглощение света по глубине, отражение у поверхности, каустика; поверхность — тонкая светлая кромка с бегущими
+// бликами, у стенок — мениск; пена — где ломались волны и падали брызги; брызги — капли-линзы, пузырьки — светлые
+// кольца. Всё сглажено по размеру пикселя (fwidth): тонкие линии на наклонной поверхности иначе идут лесенкой.
 layout(location = 0) out vec4 outColor;
 layout(binding = 0) uniform sampler2D uiTex;       // интерфейс, 1:1
 layout(binding = 1) uniform sampler2D backdrop;    // размытый кадр игры в половину панели
@@ -17,15 +18,31 @@ layout(std140, binding = 0) uniform Params {
     vec4 glass;         // x — альфа фона темы под стеклом (0..1), y — насыщенность, z — яркость стекла под подложками
     vec4 water;         // x — сила воды (0 — нет, 1 — во всю; гаснет вместе с окном), y — время, с; z — ширина столбца, px;
                         // w — сколько частиц
-    vec4 light;         // xy — тяжесть на экране (вниз — +y), в g
-    vec4 columns[24];   // высоты 96 столбцов над дном, px
+    vec4 light;         // x — тяжесть вдоль дна, y — к дну (g); z — уклон спокойной глади (px на px)
+    vec4 columns[24];   // высоты воды над дном в 96 ячейках, px
     vec4 drops[24];     // брызги и пузырьки: x, y, радиус (px), w — 1 у пузырька
+    vec4 foam[24];      // пена над 96 ячейками, 0..1
 };
 
 float heightAt(int i)
 {
     i = clamp(i, 0, 95);
     return columns[i >> 2][i & 3];
+}
+
+float foamOf(int i)
+{
+    i = clamp(i, 0, 95);
+    return foam[i >> 2][i & 3];
+}
+
+// Пена в точке x — между серединами ячеек по прямой.
+float foamAt(float x)
+{
+    const float p = x / water.z - 0.5;
+    const float fi = floor(p);
+    const int i = int(fi);
+    return mix(foamOf(i), foamOf(i + 1), p - fi);
 }
 
 // Высота воды в точке x (Catmull-Rom по серединам столбцов) и её уклон d(высота)/dx.
@@ -91,8 +108,8 @@ float caustic(vec2 px, float t)
                              9.0 * sin(px.x * 0.050 - t * 0.6) + 5.0 * sin(px.x * 0.13 + t * 1.1));
     const float e1 = cellEdge(w / 52.0, 0.8, 0.0);
     const float e2 = cellEdge(vec2(w.y * 0.7 + w.x * 0.3 + 17.0, w.x * 0.7 - w.y * 0.3 - 9.0) / 29.0, 1.2, 3.7);
-    const float l1 = softLine(e1, 0.10);
-    const float l2 = softLine(e2, 0.12);
+    const float l1 = softLine(e1, 0.07);
+    const float l2 = softLine(e2, 0.09);
     // Пятна ярче и тусклее — сетка не ровная, как настоящий свет сквозь рябь.
     const float spots = 0.55 + 0.45 * noise(px * 0.012 + vec2(t * 0.11, -t * 0.07));
     return clamp((l1 * l1 * 0.65 + l2 * l2 * 0.35) * spots, 0.0, 1.0);
@@ -125,39 +142,58 @@ void main()
 
     if (haveWater) {
         const float H = 1.0 / panel.y;
+        const float Wd = 1.0 / panel.x;
         float slope;
-        const float height = surfaceHeight(px.x, slope);
+        float height = surfaceHeight(px.x, slope);
+        // Мениск: у стенок вода чуть взбирается по стеклу.
+        if (height > 1.0) {
+            const float l = exp(-px.x / 3.5), r = exp(-(Wd - px.x) / 3.5);
+            height += 2.4 * (l + r);
+            slope += 2.4 / 3.5 * (r - l);
+        }
         const float below = px.y - (H - height);   // > 0 — под поверхностью, px
         // Край воды — переход в полтора пикселя поперёк поверхности (с учётом её наклона), без лесенки.
         const float edgeWidth = 0.75 * sqrt(1.0 + slope * slope);
+        const float fo = foamAt(px.x);
         float cover = smoothstep(-edgeWidth, edgeWidth, below) * water.x;
         vec3 w = b;
-        if (cover > 0.0) {
+        if (cover > 0.0 || fo > 0.02) {
             const float t = water.y;
             const float depth = max(below, 0.0);
-            // Рябь поверх волн — поверхность живая и в покое; преломление сильнее у поверхности, где волна круче.
-            const float ripple = sin(px.x * 0.083 + t * 3.1) * 0.6 + sin(px.x * 0.031 - t * 1.9 + px.y * 0.017) * 0.4;
-            const float reach = 0.35 + 0.65 * exp(-depth / 90.0);
-            const vec2 offset = vec2(slope * 26.0 + ripple * 2.4, sin(px.x * 0.047 + t * 2.1) * 1.4 + slope * 6.0) * reach;
+            // Крутизна волны против спокойной (наклонённой) глади: по ней преломление, блики и сдвиг каустики.
+            const float dev = slope - light.z;
+            const float reach = exp(-depth / 70.0);
+            // У поверхности фон сдвигает волна; в толще — мелкая дрожь света от ряби, которой сверху не видно.
+            const vec2 shimmer = vec2(noise(px * vec2(0.045, 0.030) + vec2(t * 0.8, t * 0.5)),
+                                      noise(px * vec2(0.030, 0.050) - vec2(t * 0.6, t * 0.9))) - 0.5;
+            const vec2 offset = vec2(dev * 30.0, abs(dev) * 6.0) * reach + shimmer * (1.6 * reach + 0.6);
             const vec3 seen = haveBackdrop ? sampleBackdrop(px + offset) : vec3(0.03, 0.07, 0.11);
             // Свет гаснет с глубиной: красный — быстрее всех, вода синеет и зеленеет к дну.
             const vec3 transmit = exp(-vec3(0.0088, 0.0037, 0.0023) * (depth + 6.0));
             const vec3 scatter = vec3(0.02, 0.17, 0.30);
             w = seen * transmit + scatter * (1.0 - transmit);
             // Под самой поверхностью — отражение (полное внутреннее): светлая полоса, гаснет за пару десятков пикселей.
-            w = mix(w, vec3(0.62, 0.82, 0.95), 0.32 * exp(-depth / 7.0));
-            // Каустика ярче у поверхности и в мелкой воде; лучи света сверху — косые полосы.
-            w += vec3(0.55, 0.80, 0.95) * caustic(px + vec2(slope * 24.0, 0.0), t) * 0.30 * exp(-depth * 0.0045);
+            w = mix(w, vec3(0.62, 0.82, 0.95), 0.28 * exp(-depth / 6.0));
+            // Каустика — слабый свет на стенке за водой: проявляется ниже поверхности, гаснет в глубину, под волной
+            // сдвигается (ярче — выходит сетка, как дно бассейна сверху); лучи света сверху — косые полосы.
+            w += vec3(0.55, 0.80, 0.95) * caustic(px + vec2(dev * 24.0, 0.0), t) * 0.12 * smoothstep(4.0, 40.0, depth)
+                 * exp(-depth / 220.0);
             const float shafts = noise(vec2(px.x * 0.016 + px.y * 0.0055 + t * 0.12, t * 0.04));
             w += vec3(0.42, 0.70, 0.88) * pow(shafts, 3.0) * 0.10 * exp(-depth * 0.008);
-            // Поверхность: мягкая светлая кромка (гаусс в пару пикселей), блик сильнее, где волна круче.
-            const float glint = 0.45 + 0.55 * clamp(abs(slope) * 2.0, 0.0, 1.0);
-            const float rim = exp(-(below * below) / 3.2);
-            w = mix(w, vec3(0.88, 0.97, 1.0), clamp(rim * glint * 0.8, 0.0, 0.8));
-            // Пена — только на крутых гребнях, клочьями.
-            const float foam = smoothstep(0.55, 1.4, abs(slope)) * smoothstep(0.45, 0.85, noise(px * 0.19 + vec2(t * 3.0, 0.0)))
-                               * exp(-depth * 0.2);
-            w = mix(w, vec3(0.95, 0.98, 1.0), clamp(foam, 0.0, 0.8));
+            // Кромка: тонкая светлая линия; блики бегут по ней пятнами и ярче на крутых волнах.
+            const float sparkle = smoothstep(0.62, 0.95, noise(vec2(px.x * 0.06 + t * 1.3, t * 0.7)));
+            const float glint = 0.5 + 0.35 * clamp(abs(dev) * 3.0, 0.0, 1.0) + 0.45 * sparkle;
+            const float rim = exp(-(below * below) / 2.0);
+            w = mix(w, vec3(0.90, 0.97, 1.0), clamp(rim * glint * 0.85, 0.0, 0.9));
+            // Пена — клочья на поверхности и тонким слоем под ней: где ломались волны, куда падали брызги.
+            if (fo > 0.02) {
+                const float band = smoothstep(-2.5, 0.5, below) * exp(-depth / 5.0);
+                const float patchy = smoothstep(0.42, 0.78, 0.6 * noise(px * 0.21 + vec2(t * 1.7, 0.0)) +
+                                                                0.6 * noise(px * 0.07 - vec2(0.0, t)));
+                const float f = clamp(fo * band * patchy * 1.4, 0.0, 0.9);
+                w = mix(w, vec3(0.96, 0.99, 1.0), f);
+                cover = max(cover, f * water.x);
+            }
         }
         // Брызги над водой — капли-линзы: фон в них перевёрнут и светлее, сверху слева — блик. Пузырьки в воде — светлое
         // кольцо с бликом, внутри почти прозрачные.

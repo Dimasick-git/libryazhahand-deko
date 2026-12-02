@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include <switch.h>
@@ -56,13 +57,25 @@ constexpr u8 GlassBackgroundAlpha = 6;
 constexpr float GlassSaturation = 1.3f;            // размытие гасит цвет — вернуть
 constexpr float PanelGlassBrightness = 0.35f;      // стекло под подложками и таблицами — темнее, текст не просвечивает
 // Стекло: образ захвата (половина панели) и ступени вдвое меньше; размытие — вниз до последней и обратно (dual Kawase).
-constexpr unsigned BlurLevels = 4;
+constexpr unsigned BlurLevels = 5;   // образы: захват и до 4 ступеней вниз; сила берёт первые levels
+// Сила «Размытия GPU» (ключ glass_strength, ползунок в меню): ступеней Kawase и шаг выборки на ступени, в текселях
+// источника. Радиус растёт примерно в 1,3 раза на отметку; 0 — выкл, 5 — прежний вид (4 образа, шаг 1).
+struct BlurStrength {
+    u8 levels;
+    float spread;
+};
+constexpr BlurStrength Strengths[] = {
+    { 0, 0.0f },  { 2, 1.0f }, { 3, 0.85f }, { 3, 1.25f }, { 4, 0.85f },
+    { 4, 1.0f },  { 4, 1.3f }, { 5, 0.85f }, { 5, 1.15f },
+};
+constexpr u8 StrengthCount = sizeof(Strengths) / sizeof(Strengths[0]);
+constexpr u8 DefaultStrength = 5;
 // Первый кадр: оверлей не показывается без стекла. Подготовка видеочипа — 0.05–0.1 с, буфер дисплея по подсказке —
 // миллисекунды; дольше этих сроков первый кадр не ждёт.
 constexpr u64 HoldPrepareNs = 700'000'000;
 constexpr u64 HoldBackdropNs = 150'000'000;
 constexpr u32 UniformBytes = DK_UNIFORM_BUF_ALIGNMENT;
-constexpr u32 PresentUniformBytes = 0x400;   // композит: стекло и вода в фоне (shaders/present.frag, Params)
+constexpr u32 PresentUniformBytes = 0x600;   // композит: стекло и вода в фоне (shaders/present.frag, Params)
 constexpr u32 CaptureCommandBytes = 0x4000;         // список захвата фона — одна отрисовка, пишется при смене буфера
 
 u64 g_t0 = 0;
@@ -71,6 +84,7 @@ u32 g_firstPrepareWaitMs = 0;    // первый кадр процесса жд�
 u32 g_firstBackdropWaitMs = 0;   // первый кадр через видеочип ждал буфер дисплея, мс
 u32 g_defaultTransferMemory = 0;
 std::atomic<bool> g_enabled{true};   // переключатель «Размытие GPU»: выключено на лету — кадры без стекла
+std::atomic<u8> g_strength{DefaultStrength};   // сила при включённом стекле, 1..8 (0 — это g_enabled = false)
 float g_layerRect[4] = { 0.0f, 0.0f, 1.0f / 1280.0f, 1.0f / 720.0f };
 Mutex g_logMutex;
 
@@ -104,13 +118,15 @@ struct Params {
     float misc[4];
     float glass[4];
     float water[4];          // сила, время, ширина столбца, сколько частиц
-    float light[4];          // тяжесть на экране
-    float columns[96];       // высоты столбцов воды над дном
+    float light[4];          // тяжесть на экране (вдоль дна, к дну) и уклон спокойной глади
+    float columns[96];       // высоты воды над дном (поток + рябь)
     float drops[24 * 4];     // брызги и пузырьки: x, y, радиус, пузырёк ли
+    float foam[96];          // пена над ячейками, 0..1
 };
+static_assert(sizeof(Params) <= PresentUniformBytes, "Params не влезает в блок композита");
 
-// Вода в фоне (tsl::water): что процессор насчитал на этот кадр — water, light, columns, drops подряд, как в Params.
-constexpr u32 WaterFloats = 4 + 4 + 96 + 24 * 4;
+// Вода в фоне (tsl::water): что процессор насчитал на этот кадр — water, light, columns, drops, foam подряд, как в Params.
+constexpr u32 WaterFloats = 4 + 4 + 96 + 24 * 4 + 96;
 float g_water[WaterFloats] = {};
 bool g_waterSet = false;   // ставит ryzGlassSetWater в этом кадре; ryzGpuBegin сбрасывает
 
@@ -127,7 +143,7 @@ struct State {
     bool configured = false;
     dk::Device device;
     dk::Queue queue;
-    dk::MemBlock uiMem, swapMem, cmdMem, codeMem, descMem, backdropMem, paramMem, captureMem, captureParamMem;
+    dk::MemBlock uiMem, swapMem, cmdMem, codeMem, descMem, backdropMem, paramMem, captureMem, captureParamMem, blurParamMem;
     dk::Shader vert, frag, srcFrag, downFrag, upFrag;
     dk::CmdBuf cmd, captureCmd;
     dk::Image uiImage;
@@ -155,6 +171,7 @@ struct State {
     DkMemBlock source = nullptr;
     u32 sourceId = 0;
     DkCmdList captureList = 0;
+    u8 recordedStrength = 0;   // под какую силу записан список захвата
     void* census = nullptr;
 } g;
 
@@ -192,6 +209,7 @@ void destroy() {
     if (g.descMem) g.descMem.destroy();
     if (g.paramMem) g.paramMem.destroy();
     if (g.captureParamMem) g.captureParamMem.destroy();
+    if (g.blurParamMem) g.blurParamMem.destroy();
     if (g.backdropMem) g.backdropMem.destroy();
     if (g.codeMem) g.codeMem.destroy();
     if (g.swapMem) g.swapMem.destroy();
@@ -321,7 +339,10 @@ bool prepare(u32 width, u32 height) {
     g.captureMem = dk::MemBlockMaker{g.device, CaptureCommandBytes}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
         .create();
-    if (!g.backdropMem || !g.paramMem || !g.captureParamMem || !g.captureMem) return false;
+    g.blurParamMem = dk::MemBlockMaker{g.device, DK_MEMBLOCK_ALIGNMENT}
+        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+        .create();
+    if (!g.backdropMem || !g.paramMem || !g.captureParamMem || !g.captureMem || !g.blurParamMem) return false;
     // До первого кадра дисплея фона нет: композит выводит интерфейс как есть.
     std::memset(g.paramMem.getCpuAddr(), 0, PresentUniformBytes);
     std::memset(g.captureParamMem.getCpuAddr(), 0, UniformBytes);
@@ -435,13 +456,21 @@ void recordCapture() {
     g.captureCmd.bindSamplerDescriptorSet(descAddr + 0x100, 2);
     g.captureCmd.bindStorageBuffer(DkStage_Fragment, 0, dkMemBlockGetGpuAddr(g.source), dkMemBlockGetSize(g.source));
     g.captureCmd.bindUniformBuffer(DkStage_Fragment, 0, g.captureParamMem.getGpuAddr(), UniformBytes);
+    // Сила: шаг выборки ступеням — push-константой в самом списке (каждый запуск списка кладёт его заново).
+    const u8 strength = g_strength.load(std::memory_order_relaxed);
+    const BlurStrength& s = Strengths[strength < StrengthCount ? strength : DefaultStrength];
+    const float blur[4] = { s.spread, 0.0f, 0.0f, 0.0f };
+    g.captureCmd.bindUniformBuffer(DkStage_Fragment, 1, g.blurParamMem.getGpuAddr(), UniformBytes);
+    g.captureCmd.pushConstants(g.blurParamMem.getGpuAddr(), UniformBytes, 0, sizeof(blur), blur);
     g.captureCmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(DkFace_None));
     g.captureCmd.bindColorState(dk::ColorState{});
     g.captureCmd.bindColorWriteState(dk::ColorWriteState{});
     g.captureCmd.bindDepthStencilState(dk::DepthStencilState{}.setDepthTestEnable(false));
     blurPass(0, g.srcFrag, -1);
-    for (unsigned i = 1; i < BlurLevels; ++i) blurPass(i, g.downFrag, int(i - 1));
-    for (unsigned i = BlurLevels - 1; i-- > 0;) blurPass(i, g.upFrag, int(i + 1));
+    const unsigned levels = s.levels < 2 ? 2u : s.levels > BlurLevels ? BlurLevels : s.levels;
+    for (unsigned i = 1; i < levels; ++i) blurPass(i, g.downFrag, int(i - 1));
+    for (unsigned i = levels - 1; i-- > 0;) blurPass(i, g.upFrag, int(i + 1));
+    g.recordedStrength = strength;
     g.captureList = g.captureCmd.finishList();
 }
 
@@ -533,8 +562,22 @@ void configure() {
         return;
     }
     // «Размытие GPU» выключено в настройках темы меню — оверлей как без стекла: кадры через libnx.
-    const bool requested = ult::parseValueFromIniSection(ult::RYZHAND_CONFIG_INI_PATH, ult::RYZHAND_PROJECT_NAME, "glass_blur") != "false";
+    // Сила — glass_strength (0..8); без него — прежний glass_blur: false — это 0, иначе прежний вид.
+    u8 strength = DefaultStrength;
+    {
+        const std::string value =
+            ult::parseValueFromIniSection(ult::RYZHAND_CONFIG_INI_PATH, ult::RYZHAND_PROJECT_NAME, "glass_strength");
+        char* end = nullptr;
+        const long parsed = value.empty() ? -1 : std::strtol(value.c_str(), &end, 10);
+        if (parsed >= 0 && end && *end == '\0')
+            strength = u8(parsed >= long(StrengthCount) ? StrengthCount - 1 : parsed);
+        else if (ult::parseValueFromIniSection(ult::RYZHAND_CONFIG_INI_PATH, ult::RYZHAND_PROJECT_NAME, "glass_blur") == "false")
+            strength = 0;
+    }
+    const bool requested = strength > 0;
+    if (requested) g_strength.store(strength, std::memory_order_relaxed);
     g_enabled.store(requested, std::memory_order_relaxed);
+    log("glass: GPU blur strength %u at launch", unsigned(strength));
 #if IS_OVERLAY_APPLET_DIRECTIVE || IS_LAUNCHER_DIRECTIVE
     // Переключатель щёлкают, пока работают меню Ryzhand (он в его настройках темы) и системный апплет (тот живёт до
     // выключения консоли): у них видеочип готовится и при выключенном «Размытии GPU», и стекло включается на лету
@@ -627,6 +670,23 @@ extern "C" void ryzGlassSetEnabled(bool on) {
 }
 extern "C" bool ryzGlassBackdropReady(void) { return g.haveFrame && !g.lost; }
 extern "C" bool ryzGlassIsEnabled(void) { return g_enabled.load(std::memory_order_relaxed); }
+
+// Сила на лету (ползунок «Размытие GPU»): 0 — выкл; иначе включено с этой силой — список захвата перепишется под неё
+// в начале следующего кадра (ryzGpuBegin).
+extern "C" void ryzGlassSetStrength(u8 strength) {
+    if (strength >= StrengthCount) strength = StrengthCount - 1;
+    if (strength == 0) {
+        ryzGlassSetEnabled(false);
+        return;
+    }
+    if (g_strength.exchange(strength, std::memory_order_relaxed) != strength)
+        log("glass: GPU blur strength %u (steps %u, spread %.2f)", unsigned(strength), unsigned(Strengths[strength].levels),
+            double(Strengths[strength].spread));
+    ryzGlassSetEnabled(true);
+}
+extern "C" u8 ryzGlassStrength(void) {
+    return g_enabled.load(std::memory_order_relaxed) ? g_strength.load(std::memory_order_relaxed) : 0;
+}
 
 // Вода этого кадра: зовёт рамка оверлея между ryzGpuBegin и ryzGpuEnd; не позвала — воды в кадре нет.
 extern "C" void ryzGlassSetWater(const float* data, u32 count) {
@@ -735,6 +795,8 @@ extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
             svcSleepThread(2'000'000);
         g_firstBackdropWaitMs = u32(armTicksToNs(armGetSystemTick() - holdStart) / 1'000'000);
     }
+    // Силу сменили — список захвата под прежний буфер переписать (видеочип прошлый кадр закончил).
+    if (g.blurOn && g.captureList && g.recordedStrength != g_strength.load(std::memory_order_relaxed)) recordCapture();
     backdrop::Frame candidate;
     g.captureThisFrame = g.blurOn && backdrop::latest(candidate) && backdrop::refresh(candidate) &&
                          ensureSource(candidate);

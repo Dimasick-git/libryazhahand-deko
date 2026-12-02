@@ -481,6 +481,12 @@ extern "C" {
     // кадр без размытия, фон темы как есть. Меню Ryzhand и системный апплет готовят видеочип и при выключенном размытии
     // (кадры через libnx, пока его не включат) — у них оно включается на лету; остальные оверлеи читают ключ при запуске.
     void ryzGlassSetEnabled(bool on) __attribute__((weak));
+    // Сила «Размытия GPU» на лету (ползунок; ключ glass_strength): 0 — выкл, 1..8, 5 — прежний вид. ryzGlassStrength —
+    // какая сейчас (0 — выключено).
+    void ryzGlassSetStrength(u8 strength) __attribute__((weak));
+    u8 ryzGlassStrength(void) __attribute__((weak));
+    // Этот кадр идёт со стеклом (живой или прежний размытый фон под интерфейсом): кадр непрозрачный.
+    bool ryzGlassBackdropReady(void) __attribute__((weak));
     // Вода в фоне этого кадра — стеклу: шейдер рисует её между размытым кадром и интерфейсом (tsl::water).
     void ryzGlassSetWater(const float* data, u32 count) __attribute__((weak));
     // Слой сдвинули (окно оверлея перетащили за шапку): новый layerRect для поиска своего окна на экране.
@@ -10232,6 +10238,9 @@ namespace tsl {
                 } else {
                     renderer->fillScreen({ 0x0, 0x0, 0x0, 0x0});
                 }
+                // Вода в фоне — за всем остальным, как у рамок Ryzhand: в панели Full; HUD-режимам и широкому кадру
+                // с откреплёнными карточками — нет.
+                if (FullMode && tsl::cfg::FramebufferWidth <= 448) water::frame(renderer);
                 
                 y = 50;
                 offset = 0;
@@ -18486,8 +18495,16 @@ namespace tsl {
     namespace water {
         inline constexpr int LevelCount = 4;
         inline constexpr float Fill[LevelCount] = { 0.0f, 0.25f, 1.0f / 3.0f, 0.5f };
-        inline constexpr int Columns = 96;             // столбцы поверхности по ширине окна
-        inline constexpr float Gravity = 1600.0f;      // пикселей в секунду за секунду на 1 g (брызги, пузырьки)
+        inline constexpr int Columns = 96;             // ячейки воды по ширине окна
+        // Поток — мелкая вода: окно как бак в пару метров, раскачка при трети ~1,1 с, после рывка вода плещется 2–3 раза.
+        inline constexpr float Gravity = 2600.0f;      // поток: px/s^2 на 1 g
+        inline constexpr float ParticleGravity = 1600.0f;   // брызги и пузырьки: px/s^2 на 1 g
+        inline constexpr float Friction = 1.3f;        // трение потока, 1/s
+        inline constexpr float Viscosity = 420.0f;     // вязкость потока, px^2/s: гасит самые короткие волны сетки
+        inline constexpr float SlopeMax = 1.4f;        // круче гладь не встаёт: стенка воды при трети — не выше ~550 px
+        inline constexpr float RippleSpeed = 560.0f, RippleStiff = 26.0f, RippleDamp = 1.15f;   // рябь поверх потока
+        inline constexpr float Breath = 110.0f;        // «дыхание» глади в покое, px/s^2: рябь ~0,7 px
+        inline constexpr float PushDepth = 26.0f;      // палец продавливает воду, px
         inline constexpr int MaxParticles = 24;        // брызги и пузырьки — столько берёт шейдер стекла
         inline constexpr const char* OwnerPath = "sdmc:/config/ryazhahand/flags/MOTION_OWNER.flag";
         inline std::atomic<int> level{0};
@@ -18508,24 +18525,30 @@ namespace tsl {
         };
 
         struct State {
-            float h[Columns] = {};       // высота поверхности над дном, px
-            float v[Columns] = {};       // скорость поверхности (вверх — плюс), px/s
-            float volume = 0.0f;         // сколько воды налито (сумма высот); к уровню идёт плавно
+            float h[Columns] = {};       // глубина потока над дном, px
+            float hPrev[Columns] = {};   // глубина в начале кадра: как быстро идут вверх гребни (пена, брызги)
+            float q[Columns + 1] = {};   // поток через грани, px^2/s; грани 0 и Columns — стенки
+            float r[Columns] = {};       // рябь поверх потока, px (среднее — ноль, объём не трогает)
+            float rv[Columns] = {};      // её скорость, px/s
+            float foam[Columns] = {};    // пена над ячейкой, 0..1
+            float push[Columns] = {};    // давление пальца: вода уходит из-под него, px
+            float modes[4] = {};         // «дыхание»: силы медленных мод глади
+            float volume = 0.0f;         // сколько воды налито (сумма глубин); к уровню идёт плавно
             bool poured = false;         // первый кадр процесса: вода уже налита
-            float slope = 0.0f, slopeSpeed = 0.0f;   // наклон глади (px на px) и его скорость — раскачка
             Particle particles[MaxParticles];
             int particleCount = 0;
             float bubbleClock = 0.0f;
             u32 seed = 0x2545f491u;
             u64 lastTick = 0;            // прошлый кадр; 0 — первый кадр показа
-            float time = 0.0f;           // для ряби и каустики в шейдере, с
-            float slowX = 0.0f, slowY = 0.0f;
-            bool slowValid = false;
+            float time = 0.0f;           // для каустики и бликов в шейдере, с
+            float ax = 0.0f, ay = 1.0f;  // тяжесть на экране с датчика, сглаженная (~40 мс): вправо и вниз, g
+            float slowAy = 1.0f;         // она же медленная (~0,3 с): рывок вверх-вниз — рябь
+            float joltPhase = 0.0f;
             float lastEdge = 0.0f, edgeSpeed = 0.0f;
             bool edgeValid = false;
             bool touching = false;
-            float touchX = 0.0f;
-            float gx = 0.0f, gy = 1.0f;  // тяжесть на экране этого кадра, g
+            float touchX = 0.0f, pushAmp = 0.0f;
+            float gt = 0.0f, gn = 1.0f;  // тяжесть этого кадра: вдоль дна (вправо +) и к дну, g
             // датчик
             HidSixAxisSensorHandle handles[2] = {};
             int handleCount = 0;
@@ -18537,7 +18560,7 @@ namespace tsl {
             int consoleAccel = -1;       // где в выборке консоли ускорение: 0 или 3; -1 — ещё не узнали
             bool consoleLogged = false;
             int liveSource = -1;         // 0 — Joy-Con, 1 — консоль
-            int sign = 0;                // знак осей: узнаётся, когда консоль держат вертикально
+            int sign = 0;                // знак осей Joy-Con: узнаётся, когда консоль держат вертикально
             bool reported = false, silentReported = false;
         };
         inline State state;
@@ -18738,37 +18761,82 @@ namespace tsl {
             return sum;
         }
 
-        // Уровень глади (высота посередине) при наклоне slope: сумма высот = объём, сухое — ноль.
-        inline float levelFor(float slope, float dx) {
-            const float center = 0.5f * dx * static_cast<float>(Columns);
-            float lo = -2000.0f, hi = 4000.0f;
-            for (int it = 0; it < 24; ++it) {
-                const float mid = 0.5f * (lo + hi);
-                float sum = 0.0f;
-                for (int i = 0; i < Columns; ++i)
-                    sum += std::max(0.0f, mid + slope * ((static_cast<float>(i) + 0.5f) * dx - center));
-                if (sum < state.volume) lo = mid;
-                else hi = mid;
-            }
-            return 0.5f * (lo + hi);
+        // Почти нормальное случайное, дисперсия 1: сумма четырёх равномерных.
+        inline float gauss() {
+            return (random01() + random01() + random01() + random01() - 2.0f) * 1.7320508f;
         }
 
-        // Столбцы-пружины: к своей высоте на наклонной глади, затухание, волны бегут к соседям (~260 px/s).
-        inline void stepSurface(float dt, float dx, float levelMid) {
-            constexpr float K = 60.0f, D = 2.6f, Speed = 260.0f;
-            const float spread = Speed * Speed / (dx * dx);
-            const float center = 0.5f * dx * static_cast<float>(Columns);
-            for (int i = 0; i < Columns; ++i) {
-                const float target = std::max(0.0f, levelMid + state.slope * ((static_cast<float>(i) + 0.5f) * dx - center));
-                const float left = state.h[i > 0 ? i - 1 : 0], right = state.h[i + 1 < Columns ? i + 1 : Columns - 1];
-                state.v[i] += (K * (target - state.h[i]) - D * state.v[i] + spread * (left + right - 2.0f * state.h[i])) * dt;
+        inline float surfaceAt(int col) {
+            return std::max(0.0f, state.h[col] + state.r[col]);
+        }
+
+        // Поток через грани: перепад уровня (с давлением пальца) и тяжесть вдоль дна гонят воду по глубине грани, трение и
+        // вязкость гасят. Ячейка не отдаёт больше, чем в ней есть: сухое дно остаётся сухим, объём сходится точно.
+        inline void stepFlow(float dt, float dx) {
+            float qn[Columns + 1];
+            const float gN = Gravity * state.gn, gT = Gravity * state.gt;
+            const float* h = state.h;
+            const float* q = state.q;
+            const float* push = state.push;
+            qn[0] = qn[Columns] = 0.0f;
+            for (int f = 1; f < Columns; ++f) {
+                const float hf = 0.5f * (h[f - 1] + h[f]);
+                if (hf < 0.02f) {
+                    qn[f] = 0.0f;
+                    continue;
+                }
+                float a = -gN * hf * ((h[f] + push[f]) - (h[f - 1] + push[f - 1])) / dx + gT * hf - Friction * q[f];
+                a += Viscosity * (q[f + 1] - 2.0f * q[f] + q[f - 1]) / (dx * dx);
+                qn[f] = q[f] + a * dt;
             }
             for (int i = 0; i < Columns; ++i) {
-                state.h[i] += state.v[i] * dt;
-                if (state.h[i] < 0.0f) {
-                    state.h[i] = 0.0f;
-                    if (state.v[i] < 0.0f) state.v[i] = 0.0f;
+                const float out = std::max(qn[i + 1], 0.0f) - std::min(qn[i], 0.0f);
+                if (out > 0.0f && out * dt > h[i] * dx) {
+                    const float s = h[i] * dx / (out * dt);
+                    if (qn[i + 1] > 0.0f) qn[i + 1] *= s;
+                    if (qn[i] < 0.0f) qn[i] *= s;
                 }
+            }
+            for (int i = 0; i < Columns; ++i)
+                state.h[i] = std::max(0.0f, state.h[i] - (qn[i + 1] - qn[i]) * dt / dx);
+            std::memcpy(state.q, qn, sizeof(qn));
+        }
+
+        // Рябь поверх потока: палец, капли, тряска, «дыхание»; бежит быстрее потока и гаснет за пару секунд.
+        inline void stepRipple(float dt, float dx) {
+            float acc[Columns];
+            const float s = RippleSpeed * RippleSpeed / (dx * dx);
+            for (int i = 0; i < Columns; ++i) {
+                const float left = state.r[i > 0 ? i - 1 : 0], right = state.r[i + 1 < Columns ? i + 1 : Columns - 1];
+                acc[i] = -RippleStiff * state.r[i] - RippleDamp * state.rv[i] + s * (left + right - 2.0f * state.r[i]);
+            }
+            float mean = 0.0f;
+            for (int i = 0; i < Columns; ++i) {
+                state.rv[i] += acc[i] * dt;
+                state.r[i] += state.rv[i] * dt;
+                mean += state.r[i];
+            }
+            mean /= static_cast<float>(Columns);
+            for (int i = 0; i < Columns; ++i) {
+                state.r[i] -= mean;
+                if (state.h[i] < 2.0f) {   // на сухом дне ряби нет
+                    state.r[i] *= 0.9f;
+                    state.rv[i] *= 0.9f;
+                }
+            }
+        }
+
+        // «Дыхание»: медленные моды глади со случайной силой (память ~1,2 с) — вода живая и в покое.
+        inline void breathe(float dt, float width, float dx) {
+            const float kick = std::sqrt(dt) * Breath;
+            for (int j = 0; j < 4; ++j)
+                state.modes[j] += -state.modes[j] / 1.2f * dt + gauss() * kick / static_cast<float>(1 + j);
+            for (int i = 0; i < Columns; ++i) {
+                const float x = (static_cast<float>(i) + 0.5f) * dx;
+                float f = 0.0f;
+                for (int j = 0; j < 4; ++j)
+                    f += state.modes[j] * std::cos(static_cast<float>(j + 2) * 3.14159265f * x / width);
+                state.rv[i] += f * dt;
             }
         }
 
@@ -18791,14 +18859,27 @@ namespace tsl {
             p.phase = 6.2831f * random01();
         }
 
-        inline void moveParticles(float h, float gx, float gy, float width, float height, float dx) {
+        inline void addDrop(float x, float y, float vx, float vy, float width) {
+            if (state.particleCount >= MaxParticles) return;
+            Particle& p = state.particles[state.particleCount++];
+            p.bubble = false;
+            p.r = 1.6f + 1.6f * random01();
+            p.x = std::clamp(x, p.r, width - p.r);
+            p.y = y - p.r - 1.0f;
+            p.vx = vx;
+            p.vy = vy;
+            p.phase = 0.0f;
+        }
+
+        inline void moveParticles(float h, float width, float height, float dx) {
+            const float gx = state.gt * ParticleGravity, gy = state.gn * ParticleGravity;
             const float glen = std::max(1.0f, std::sqrt(gx * gx + gy * gy));
             for (int i = 0; i < state.particleCount;) {
                 Particle& p = state.particles[i];
                 const int col = columnAt(p.x, dx);
-                const float surface = height - state.h[col];
+                const float surface = height - surfaceAt(col);
                 if (p.bubble) {
-                    // Пузырёк всплывает против тяжести и виляет; у поверхности лопается и чуть качает воду.
+                    // Пузырёк всплывает против тяжести и виляет; у поверхности лопается: ямка ряби и чуть пены.
                     p.phase += h * 5.0f;
                     const float speed = 36.0f + 9.0f * p.r;
                     const float tx = -gx / glen * speed + std::cos(p.phase) * 12.0f, ty = -gy / glen * speed;
@@ -18811,7 +18892,8 @@ namespace tsl {
                     if (p.x > width - p.r) p.x = width - p.r;
                     if (p.y > height - p.r) p.y = height - p.r;
                     if (p.y - p.r <= surface || state.h[col] < 2.0f * p.r) {
-                        state.v[col] -= 30.0f;
+                        state.rv[col] -= 30.0f;
+                        state.foam[col] = std::min(1.0f, state.foam[col] + 0.06f);
                         state.particles[i] = state.particles[--state.particleCount];
                         continue;
                     }
@@ -18823,9 +18905,11 @@ namespace tsl {
                     if (p.x < p.r) { p.x = p.r; p.vx = -p.vx * 0.5f; }
                     if (p.x > width - p.r) { p.x = width - p.r; p.vx = -p.vx * 0.5f; }
                     if (p.y < p.r) { p.y = p.r; p.vy = -p.vy * 0.5f; }
-                    // Упала обратно в воду — её нет, вода чуть вздрагивает.
+                    // Упала обратно: ямка и кольца ряби, клочок пены.
                     if (p.vy > 0.0f && (p.y >= surface || p.y >= height - p.r)) {
-                        state.v[col] -= 0.08f * p.vy;
+                        for (int c = std::max(0, col - 1); c <= std::min(Columns - 1, col + 1); ++c)
+                            state.rv[c] -= (c == col ? 0.10f : 0.05f) * p.vy;
+                        state.foam[col] = std::min(1.0f, state.foam[col] + 0.25f);
                         state.particles[i] = state.particles[--state.particleCount];
                         continue;
                     }
@@ -18834,33 +18918,62 @@ namespace tsl {
             }
         }
 
-        // Брызги — с гребней, что быстро идут вверх.
-        inline void spray(float width, float height, float dx) {
-            for (int i = 0; i < Columns && state.particleCount < MaxParticles; ++i) {
-                if (state.v[i] < 240.0f || state.h[i] < 4.0f || random01() > 0.15f) continue;
-                Particle& d = state.particles[state.particleCount++];
-                d.bubble = false;
-                d.r = 1.6f + 1.6f * random01();
-                d.x = (static_cast<float>(i) + random01()) * dx;
-                d.y = height - state.h[i] - d.r - 1.0f;
-                d.vx = (random01() - 0.5f) * 120.0f + state.slopeSpeed * 60.0f;
-                d.vy = -std::min(0.9f * state.v[i], 900.0f) - 120.0f * random01();
-                d.phase = 0.0f;
-                if (d.x < d.r) d.x = d.r;
-                if (d.x > width - d.r) d.x = width - d.r;
+        // Пена: где волна ломается (гребень резко идёт вверх на крутом склоне) и где вода бьёт в стенку; плывёт с
+        // потоком и тает за секунду. rise — с какой скоростью поток поднялся за кадр, px/s.
+        inline void updateFoam(float dt, float dx, float* rise) {
+            const float still = state.gt / std::max(state.gn, 0.35f);
+            for (int i = 0; i < Columns; ++i) rise[i] = dt > 0.0f ? (state.h[i] - state.hPrev[i]) / dt : 0.0f;
+            for (int i = 0; i < Columns; ++i) {
+                const float left = state.h[i > 0 ? i - 1 : 0], right = state.h[i + 1 < Columns ? i + 1 : Columns - 1];
+                const float dev = (right - left) / (2.0f * dx) - still;
+                if (rise[i] > 260.0f && std::fabs(dev) > 0.35f)
+                    state.foam[i] += std::min(1.0f, (rise[i] - 260.0f) / 400.0f) * 4.0f * dt;
+            }
+            for (const int i : { 0, Columns - 1 })
+                if (rise[i] > 220.0f) state.foam[i] += std::min(1.0f, (rise[i] - 220.0f) / 300.0f) * 3.0f * dt;
+            float src[Columns];
+            std::memcpy(src, state.foam, sizeof(src));
+            const float melt = std::max(0.0f, 1.0f - dt * 1.1f);
+            for (int i = 0; i < Columns; ++i) {
+                const float u = 0.5f * (state.q[i] + state.q[i + 1]) / std::max(state.h[i], 1.0f);
+                const float x = std::clamp(static_cast<float>(i) + 0.5f - u * dt / dx, 0.5f,
+                                           static_cast<float>(Columns) - 0.5f) - 0.5f;
+                const int k = static_cast<int>(x);
+                const float t = x - static_cast<float>(k);
+                const int k1 = std::min(k + 1, Columns - 1);
+                const float v = (src[k] * (1.0f - t) + src[k1] * t) * melt;
+                state.foam[i] = state.h[i] < 1.0f ? 0.0f : std::min(1.0f, v);
             }
         }
 
-        // Видеочип: высоты, частицы, время — шейдер стекла нарисует воду сам.
+        // Брызги — с гребней, что резко идут вверх, и от удара воды в стенку.
+        inline void spray(const float* rise, float width, float height, float dx) {
+            for (int i = 0; i < Columns && state.particleCount < MaxParticles; ++i) {
+                const bool wall = i == 0 || i == Columns - 1;
+                const float threshold = wall ? 380.0f : 450.0f;
+                if (rise[i] < threshold || state.h[i] < 4.0f) continue;
+                if (random01() > 0.12f * std::min(2.0f, (rise[i] - threshold) / 300.0f + 0.3f)) continue;
+                const float u = 0.5f * (state.q[i] + state.q[i + 1]) / std::max(state.h[i], 1.0f);
+                float vx = u * 0.5f + (random01() - 0.5f) * 100.0f;
+                if (wall) vx = (60.0f + 80.0f * random01()) * (i == 0 ? 1.0f : -1.0f);
+                const float x = (static_cast<float>(i) + random01()) * dx;
+                const float vy = -std::min(0.75f * rise[i], 900.0f) - 80.0f * random01();
+                addDrop(x, height - surfaceAt(i), vx, vy, width);
+            }
+        }
+
+        // Видеочип: высоты (поток + рябь), частицы, пена, время, тяжесть и уклон спокойной глади — шейдер стекла
+        // нарисует воду сам.
         inline void sendToGpu(float strength, float dx) {
-            float data[4 + 4 + Columns + MaxParticles * 4] = {};
+            float data[4 + 4 + Columns + MaxParticles * 4 + Columns] = {};
             data[0] = strength;
             data[1] = state.time;
             data[2] = dx;
             data[3] = static_cast<float>(state.particleCount);
-            data[4] = state.gx;
-            data[5] = state.gy;
-            for (int i = 0; i < Columns; ++i) data[8 + i] = state.h[i];
+            data[4] = state.gt;
+            data[5] = state.gn;
+            data[6] = state.gt / std::max(state.gn, 0.35f);
+            for (int i = 0; i < Columns; ++i) data[8 + i] = surfaceAt(i);
             for (int i = 0; i < state.particleCount; ++i) {
                 float* p = data + 8 + Columns + i * 4;
                 p[0] = state.particles[i].x;
@@ -18868,6 +18981,7 @@ namespace tsl {
                 p[2] = state.particles[i].r;
                 p[3] = state.particles[i].bubble ? 1.0f : 0.0f;
             }
+            for (int i = 0; i < Columns; ++i) data[8 + Columns + MaxParticles * 4 + i] = state.foam[i];
             ryzGlassSetWater(data, static_cast<u32>(sizeof(data) / sizeof(float)));
         }
 
@@ -18876,7 +18990,7 @@ namespace tsl {
             static float surface[1280];
             const s32 pixels = std::min<s32>(static_cast<s32>(width), 1280);
             float top = height;
-            auto at = [](int k) { return state.h[k < 0 ? 0 : k >= Columns ? Columns - 1 : k]; };
+            auto at = [](int k) { return surfaceAt(k < 0 ? 0 : k >= Columns ? Columns - 1 : k); };
             for (s32 x = 0; x < pixels; ++x) {
                 const float p = (static_cast<float>(x) + 0.5f) / dx - 0.5f;
                 const int i = static_cast<int>(std::floor(p));
@@ -18901,9 +19015,9 @@ namespace tsl {
         inline void pause() {
             stopSensor();
             state.lastTick = 0;
-            state.slowValid = false;
             state.edgeValid = false;
             state.touching = false;
+            state.pushAmp = 0.0f;
             state.reported = false;
         }
 
@@ -18919,14 +19033,15 @@ namespace tsl {
             if (!state.poured) {
                 state.poured = true;
                 state.volume = target;
-                for (int i = 0; i < Columns; ++i) state.h[i] = Fill[lv] * height;
+                for (int i = 0; i < Columns; ++i) state.h[i] = state.hPrev[i] = Fill[lv] * height;
             }
             // Воды нет и не наливают — ни датчиков, ни отрисовки.
             if (lv == 0 && state.volume < 0.5f * static_cast<float>(Columns)) {
                 if (state.volume != 0.0f) {
                     state.volume = 0.0f;
-                    for (int i = 0; i < Columns; ++i) state.h[i] = state.v[i] = 0.0f;
-                    state.slope = state.slopeSpeed = 0.0f;
+                    for (int i = 0; i < Columns; ++i)
+                        state.h[i] = state.hPrev[i] = state.r[i] = state.rv[i] = state.foam[i] = state.push[i] = 0.0f;
+                    for (int i = 0; i <= Columns; ++i) state.q[i] = 0.0f;
                     state.particleCount = 0;
                 }
                 stopSensor();
@@ -18957,58 +19072,65 @@ namespace tsl {
                        (!state.consoleTryTick || armTicksToNs(now - state.consoleTryTick) >= 1'000'000'000ULL)) {
                 acquireConsole(now);
             }
-            float gx = 0.0f, gy = 1.0f;   // данных нет — гладь по горизонту окна
-            float fastX = 0.0f, fastY = 0.0f;
+            // Тяжесть на экране с датчика (g): вправо — ax, вниз по экрану — ay; рывки входят в неё же — поток на них
+            // отвечает сам. Встроенный датчик консоли даёт направление тяжести: лёжа экраном вверх z = -1, стоя y = -1,
+            // x — вправо по экрану. Joy-Con — со знаком осей, как узнали; данных нет — дно окна внизу.
+            float ax = 0.0f, ay = 1.0f;
             HidVector raw{};
             if (state.started && readMotion(now, raw)) {
-                // Знак осей: консоль держат вертикально экраном к себе — тяжесть вниз по экрану. До этого — как у покоя
-                // (0, 0, -1): ускорение читается направлением тяжести.
-                const float ax = std::fabs(raw.x), ay = std::fabs(raw.y), az = std::fabs(raw.z);
-                if (!state.sign && state.handheld && ay > 0.6f && ay > ax && ay > az) {
-                    state.sign = raw.y > 0.0f ? 1 : -1;
-                    dock::log("water: the console is upright, axis sign %d", state.sign);
+                if (state.liveSource == 1) {
+                    ax = raw.x;
+                    ay = -raw.y;
+                } else {
+                    const float rx = std::fabs(raw.x), ry = std::fabs(raw.y), rz = std::fabs(raw.z);
+                    if (!state.sign && state.handheld && ry > 0.6f && ry > rx && ry > rz) {
+                        state.sign = raw.y > 0.0f ? 1 : -1;
+                        dock::log("water: the console is upright, axis sign %d", state.sign);
+                    }
+                    const float s = state.sign ? static_cast<float>(state.sign) : -1.0f;
+                    ax = -s * raw.x;
+                    ay = state.handheld ? s * raw.y : 1.0f;   // контроллер держат лёжа: низ — низ экрана
                 }
-                const float s = state.sign ? static_cast<float>(state.sign) : -1.0f;
-                if (!state.slowValid) {
-                    state.slowX = raw.x;
-                    state.slowY = raw.y;
-                    state.slowValid = true;
-                }
-                const float k = std::min(1.0f, dt * 5.0f);   // наклон — за ~0,2 с, рывок — сразу
-                state.slowX += (raw.x - state.slowX) * k;
-                state.slowY += (raw.y - state.slowY) * k;
-                const float tiltY = state.handheld ? s * state.slowY : 1.0f;   // контроллер держат лёжа: низ — низ экрана
-                gx = -s * state.slowX;
-                gy = tiltY;
-                fastX = -s * (raw.x - state.slowX);
-                fastY = s * (raw.y - state.slowY);
                 if (!state.reported && armTicksToNs(now - state.shownTick) >= 1'000'000'000ULL) {
                     state.reported = true;
-                    dock::log("water: accel x=%.2f y=%.2f z=%.2f g, on screen x=%.2f y=%.2f, axis sign %d",
+                    dock::log("water: accel x=%.2f y=%.2f z=%.2f g, on screen x=%.2f y=%.2f (%s)",
                               static_cast<double>(raw.x), static_cast<double>(raw.y), static_cast<double>(raw.z),
-                              static_cast<double>(gx), static_cast<double>(gy), state.sign);
+                              static_cast<double>(ax), static_cast<double>(ay),
+                              state.liveSource == 1 ? "console sensor" : "controller sensor");
                 }
             }
-            // Окно тащат: вода в нём отстаёт от его рывков — как от рывка консоли.
+            const float k = std::min(1.0f, dt * 25.0f);
+            state.ax += (ax - state.ax) * k;
+            state.ay += (ay - state.ay) * k;
+            state.slowAy += (state.ay - state.slowAy) * std::min(1.0f, dt * 3.0f);
+            const float fastY = state.ay - state.slowAy;
+            // Окно тащат: его ускорение — как рывок консоли вбок.
+            float edgeG = 0.0f;
             {
                 const float edge = static_cast<float>(static_cast<s32>(ult::layerEdge));
                 if (state.edgeValid && dt > 0.0f) {
                     const float speed = (edge - state.lastEdge) / dt;
                     const float accel = (speed - state.edgeSpeed) / dt;
                     state.edgeSpeed = speed;
-                    fastX += std::clamp(-accel / Gravity, -3.0f, 3.0f);
+                    edgeG = std::clamp(-accel / Gravity, -1.5f, 1.5f);
                 } else {
                     state.edgeSpeed = 0.0f;
                 }
                 state.lastEdge = edge;
                 state.edgeValid = true;
             }
-            if (gy < 0.2f) gy = 0.2f;   // вода всегда «на дне» окна: модель по столбцам, лить вверх некуда
-            state.gx = gx + fastX;
-            state.gy = gy + fastY;
-            // Палец в воде: касание — ямка и пузырьки, ведение — волна идёт за пальцем.
+            // Лёжа (тяжести в плоскости экрана мало) наклон гасится: дно окна — дно, шум датчика воду не качает.
+            {
+                const float inPlane = std::sqrt(state.ax * state.ax + state.ay * state.ay);
+                float fade = std::clamp((inPlane - 0.25f) / 0.3f, 0.0f, 1.0f);
+                fade = fade * fade * (3.0f - 2.0f * fade);
+                state.gn = std::max(state.ay, 0.35f);
+                state.gt = std::clamp(state.ax * fade + edgeG, -SlopeMax * state.gn, SlopeMax * state.gn);
+            }
+            // Палец в воде: давит ямку в потоке, удар и след — рябью, пузырьки.
             {
                 const auto& touch = ult::currentTouchState;
+                float pushTarget = 0.0f;
                 bool inWater = false;
                 if (touch.count > 0 && dt > 0.0f) {
                     const float fx = static_cast<float>(touch.touches[0].x) - static_cast<float>(static_cast<s32>(ult::layerEdge));
@@ -19017,10 +19139,11 @@ namespace tsl {
                         const int col = columnAt(fx, dx);
                         if (fy >= height - state.h[col] - 24.0f && state.h[col] > 1.0f) {
                             inWater = true;
+                            pushTarget = PushDepth;
                             const float move = state.touching ? (fx - state.touchX) : 0.0f;
                             for (int c = std::max(0, col - 4); c <= std::min(Columns - 1, col + 4); ++c) {
                                 const float w = std::exp(-0.35f * static_cast<float>((c - col) * (c - col)));
-                                state.v[c] -= (state.touching ? 0.0f : 260.0f) * w + std::fabs(move) * 6.0f * w;
+                                state.rv[c] -= (state.touching ? 0.0f : 260.0f) * w + std::fabs(move) * 6.0f * w;
                             }
                             if (!state.touching)
                                 for (int b = 0; b < 3; ++b)
@@ -19032,37 +19155,45 @@ namespace tsl {
                     }
                 }
                 state.touching = inWater;
+                state.pushAmp += (pushTarget - state.pushAmp) * std::min(1.0f, dt * (pushTarget > state.pushAmp ? 20.0f : 8.0f));
+                for (int i = 0; i < Columns; ++i) {
+                    const float d = ((static_cast<float>(i) + 0.5f) * dx - state.touchX) / 14.0f;
+                    state.push[i] = state.pushAmp > 0.05f ? state.pushAmp * std::exp(-d * d) : 0.0f;
+                }
             }
             if (dt > 0.0f) {
+                std::memcpy(state.hPrev, state.h, sizeof(state.h));
                 // Пузырьки со дна: по одному примерно раз в 0,7 с, от тряски — стайкой.
-                const float shake = std::fabs(fastX) + std::fabs(fastY);
+                const float shake = std::fabs(fastY) + std::fabs(state.ax - ax) * 4.0f;
                 state.bubbleClock += dt * (1.0f + 6.0f * std::min(shake, 2.0f));
                 while (state.bubbleClock > 0.7f) {
                     state.bubbleClock -= 0.7f * (0.6f + 0.8f * random01());
                     addBubble(width * random01(), height - 4.0f - 2.0f * random01(), dx);
                 }
-                // Наклон глади: догоняет горизонт (жёсткость 12, затухание 0,8 — вода плещется несколько секунд),
-                // рывок вбок толкает его; рывок вверх-вниз — рябь по всей глади.
-                const float slopeTarget = std::clamp(gx / std::max(gy, 0.2f), -1.25f, 1.25f);
-                const int steps = std::min(24, static_cast<int>(dt * 240.0f) + 1);
-                const float h = dt / static_cast<float>(steps);
-                state.slopeSpeed += fastX * 8.0f * dt;
-                for (int i = 0; i < Columns; ++i)
-                    state.v[i] += fastY * 260.0f * std::sin(static_cast<float>(i) * 0.9f + state.time * 7.0f) * dt;
-                for (int i = 0; i < steps; ++i) {
-                    state.slopeSpeed += (12.0f * (slopeTarget - state.slope) - 0.8f * state.slopeSpeed) * h;
-                    state.slope = std::clamp(state.slope + state.slopeSpeed * h, -1.4f, 1.4f);
+                // Рывок вверх-вниз — рябь по всей глади.
+                if (std::fabs(fastY) > 0.12f) {
+                    state.joltPhase += dt * 7.0f;
+                    const float jolt = fastY - std::copysign(0.12f, fastY);
+                    for (int i = 0; i < Columns; ++i)
+                        state.rv[i] += jolt * 240.0f * std::sin(static_cast<float>(i) * 0.9f + state.joltPhase) * dt;
                 }
-                // Наливается и уходит плавно.
+                float hmax = 1.0f;
+                for (int i = 0; i < Columns; ++i) hmax = std::max(hmax, state.h[i]);
+                const float c = std::max(std::sqrt(Gravity * state.gn * hmax), RippleSpeed);
+                const int steps = std::clamp(static_cast<int>(std::ceil(dt / (0.45f * dx / c))), 1, 80);
+                const float h = dt / static_cast<float>(steps);
+                for (int i = 0; i < steps; ++i) {
+                    stepFlow(h, dx);
+                    stepRipple(h, dx);
+                    moveParticles(h, width, height, dx);
+                }
+                breathe(dt, width, dx);
+                float rise[Columns];
+                updateFoam(dt, dx, rise);
+                spray(rise, width, height, dx);
+                // Наливается и уходит плавно; поправка счёта — объём держится точно.
                 state.volume += (target - state.volume) * std::min(1.0f, dt * 2.5f);
                 if (std::fabs(target - state.volume) < 0.5f) state.volume = target;
-                const float levelMid = levelFor(state.slope, dx);
-                for (int i = 0; i < steps; ++i) {
-                    stepSurface(h, dx, levelMid);
-                    moveParticles(h, state.gx * Gravity, state.gy * Gravity, width, height, dx);
-                }
-                spray(width, height, dx);
-                // Поправка счёта: объём держится точно.
                 const float add = (state.volume - total()) / static_cast<float>(Columns);
                 for (int i = 0; i < Columns; ++i) state.h[i] = std::max(0.0f, state.h[i] + add);
             }
@@ -21083,7 +21214,9 @@ namespace tsl {
                     tsl::Overlay::get()->hide();
                     shData->overlayOpen = false;
                 }
-                // Правый оверлей: на запуске — показаться; другой на его место или закрыли слева — выйти.
+            #endif
+                // Правый оверлей: на запуске — показаться; другой на его место или закрыли слева — выйти. И монитор: из
+                // плитки меню HOME (sys-quick) он поднимается во втором загрузчике.
                 if (dock::docked()) {
                     switch (dock::dockedFollow(nowNs, shData->overlayOpen.load(std::memory_order_acquire))) {
                         case 1:
@@ -21099,7 +21232,6 @@ namespace tsl {
                             break;
                     }
                 }
-            #endif
                 // Оверлей вернули из меню HOME — поднять его здесь, в первом загрузчике.
                 if (!overlayAppletMode && !dock::docked()) {
                     static u64 lastUndockCheckNs = 0;
@@ -21998,8 +22130,14 @@ namespace tsl {
         #if IS_STATUS_MONITOR_DIRECTIVE
                     if (idx == WaiterObject_HomeButton || idx == WaiterObject_PowerButton) { // Changed condition to exclude capture button
                         if (shData->overlayOpen && !isValidOverlayMode()) {
-                            tsl::Overlay::get()->hide();
-                            shData->overlayOpen = false;
+                            // В меню HOME (второй загрузчик) HOME — как у прочих окон справа: окно остаётся, прячется по
+                            // отпусканию или вместе с быстрыми настройками (tsl::dock).
+                            if (!dock::docked() || idx != WaiterObject_HomeButton ||
+                                !dock::homeEvent(armTicksToNs(armGetSystemTick()))) {
+                                if (dock::docked() && idx == WaiterObject_PowerButton) dock::log("power button: hiding");
+                                tsl::Overlay::get()->hide();
+                                shData->overlayOpen = false;
+                            }
                         }
                     }
         #else
@@ -22111,7 +22249,10 @@ namespace tsl {
                             }
                             #endif
         
-                            ult::disableTransparency = true;
+                            // Снимок со стеклом на видеочипе: кадр и так непрозрачный (под интерфейсом — размытый фон), а
+                            // погашенная прозрачность закрасила бы стекло фоном темы — на снимке не было бы размытия.
+                            // Без стекла — как у Ultrahand (непрозрачный оверлей на снимке).
+                            if (!(ryzGlassBackdropReady && ryzGlassBackdropReady())) ult::disableTransparency = true;
                             eventClear(&captureButtonPressEvent);
                         #if IS_OVERLAY_APPLET_DIRECTIVE
                             overlayAppletOnCaptureButton();
