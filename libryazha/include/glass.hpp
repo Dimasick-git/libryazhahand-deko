@@ -12,6 +12,10 @@
 #include <atomic>
 #include <cstdlib>
 
+// Регионы апстримного стекла (панели Status Monitor и оверлеев с USING_GLASS_PANEL_DIRECTIVE) тоже выключены: код под
+// ULT_GLASS_REGIONS опирается на стекло Ultrahand, которого здесь нет.
+#define ULT_GLASS_REGIONS 0
+
 namespace ult::glass {
 
     inline Result request(Service* srv, u32 cmd, const void* in, u32 inSize, void* out = nullptr, u32 outSize = 0,

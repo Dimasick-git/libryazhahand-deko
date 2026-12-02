@@ -5892,7 +5892,7 @@ namespace tsl {
             #if USING_LIVE_LOGGING_DIRECTIVE
                 if (ult::glassLog) this->m_cgTick = s_rTick; // when the strip in use was published (latency log)
             #endif
-            #if IS_STATUS_MONITOR_DIRECTIVE
+            #if IS_STATUS_MONITOR_DIRECTIVE && ULT_GLASS_REGIONS   // апстримное стекло (регионы) у Ryzhand выключено
                 // Full mode: no frame without its glass. Until the first glass frame since Full mode
                 // was (re)entered (no draw for 0.5 s), it's held back as a panel is (s_panelHold, up to 1 s).
                 static u64 s_fullWaitNs = 0, s_fullLastNs = 0;
