@@ -22823,6 +22823,9 @@ namespace tsl {
 
         ueventCreate(&shData.comboEvent, false);
         ueventCreate(&eventPollerStopEvent, false); // before the input thread starts; stays set once signalled (exit only)
+        // Поллер сна (PSC) у Ryzhand не запускается, но выход сигналит и его событие: без создания ueventSignal обходит
+        // пустой список слушателей (NULL) и роняет ovlloader при закрытии оверлея.
+        ueventCreate(&sleepStopEvent, false);
 
         Thread backgroundHapticsThread;
         threadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x1000, 0x2c, -2);
