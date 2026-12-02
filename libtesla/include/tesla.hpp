@@ -10241,6 +10241,12 @@ namespace tsl {
                 // Вода в фоне — за всем остальным, как у рамок Ryzhand: в панели Full; HUD-режимам и широкому кадру
                 // с откреплёнными карточками — нет.
                 if (FullMode && tsl::cfg::FramebufferWidth <= 448) water::frame(renderer);
+                // Полоса цвета темы у края панели, обращённого к экрану, — как у рамок Ryzhand и остальных оверлеев. В широком
+                // кадре полного режима панель — левые 448 px.
+                if (FullMode && !(tsl::cfg::FramebufferWidth > 448 && fullPanelHidden)) {
+                    if (tsl::cfg::FramebufferWidth > 448) renderer->drawRect(448 - 3, 0, 3, 720, a(highlightColor1));
+                    else renderer->drawAccentEdge();
+                }
                 
                 y = 50;
                 offset = 0;
@@ -10250,7 +10256,7 @@ namespace tsl {
                 const std::string& renderSubtitle = m_subtitle;
                 
                 renderer->drawString(renderTitle, false, 20, 50, 32, defaultOverlayColor);
-                renderer->drawStringWithColoredSections(renderSubtitle, false, tsl::s_dividerSpecialChars, 20, y+2+23, 15, bannerVersionTextColor, separatorColor);
+                renderer->drawStringWithColoredSections(renderSubtitle, false, tsl::s_dividerSpecialChars, 20, y+2+23, 15, bannerVersionTextColor, textSeparatorColor);
                 
                 if (FullMode == true && ult::useBottomLine)
                     renderer->drawRect(15, tsl::cfg::FramebufferHeight - 73,
@@ -17574,6 +17580,9 @@ namespace tsl {
         inline std::atomic<bool> buttons{true};
         // Чужое окно открывалось, пока открыто своё (панели sys-quick — вернуть ввод игре, когда закроется).
         inline std::atomic<bool> otherSeen{false};
+        // Повторный захват ввода заведён закрытием панели sys-quick: am, убирая её, отдаёт фокус меню HOME, а не только
+        // игре, — повторять захват и без игры (иначе меню HOME под окном получало бы кнопки вместе с ним).
+        inline std::atomic<bool> reassertWithoutGame{false};
         // Окно тащат: файл перепишется, когда отпустят.
         inline std::atomic<bool> dragging{false};
         // Окно перенесли: 1 — влево, 2 — вправо; в config.ini пишет фоновый поток.
@@ -21244,7 +21253,10 @@ namespace tsl {
                     // ввод, который оверлей мог отнять при своём открытии.
                     if (!overlayAppletMode && shData->overlayOpen.load(std::memory_order_acquire) &&
                         ult::currentForeground.load(std::memory_order_acquire)) {
-                        if (dockEvents & dock::PanelClosed) ult::foregroundReassertStartTick.store(nowTick, std::memory_order_release);
+                        if (dockEvents & dock::PanelClosed) {
+                            ult::foregroundReassertStartTick.store(nowTick, std::memory_order_release);
+                            dock::reassertWithoutGame.store(true, std::memory_order_release);
+                        }
                         if (dockEvents & dock::PanelOpened) hlp::requestForeground(true, false);
                     }
                 }
@@ -21413,6 +21425,7 @@ namespace tsl {
                                 u64 expected = burstStartTick;
                                 ult::foregroundReassertStartTick.compare_exchange_strong(
                                     expected, 0, std::memory_order_acq_rel);
+                                dock::reassertWithoutGame.store(false, std::memory_order_release);
                             } else if (armTicksToNs(nowTick - lastForegroundReassertTick) >= FOREGROUND_REASSERT_INTERVAL_NS) {
                                 lastForegroundReassertTick = nowTick;
                                 if (shData->overlayOpen && ult::currentForeground.load(std::memory_order_acquire)) {
@@ -21426,7 +21439,8 @@ namespace tsl {
                                     // alive in case an application appears mid-burst.
                                     u64 appAruid = 0;
                                     pmdmntGetApplicationProcessId(&appAruid);
-                                    if (appAruid != 0) {
+                                    // Заведён закрытием панели — и без игры: фокус перебило меню HOME.
+                                    if (appAruid != 0 || dock::reassertWithoutGame.load(std::memory_order_acquire)) {
                                         #if IS_STATUS_MONITOR_DIRECTIVE
                                         if (!isValidOverlayMode())
                                             hlp::requestForeground(true, false);
@@ -22671,6 +22685,18 @@ namespace tsl {
     
     __attribute__((noinline)) inline void setNextOverlay(const std::string& ovlPath, std::string origArgs) {
         std::lock_guard lk(setNextOverlayMutex);
+        // Второй загрузчик (оверлей в меню HOME, справа) следующий оверлей из envSetNextLoad не поднимает: после выхода
+        // оверлея он берёт только DOCK_REQUEST, а без него выходит. Запуск отсюда (режимы монитора, другой оверлей) уходит
+        // первому загрузчику тем же запросом, что возвращает окно из меню HOME: его раз в 300 мс берёт оверлей слева.
+        // Возврат в Ryzhand — ничего не писать: Ryzhand и так в первом загрузчике.
+        if (dock::docked()) {
+            if (!ovlPath.empty() && ult::getNameFromPath(ovlPath) != "ovlmenu.ovl") {
+                const bool written = dock::writeRequest(dock::UndockRequestPath, ovlPath, origArgs);
+                dock::log("launch from the HOME menu: %s %s -> the first loader (%s)", ovlPath.c_str(), origArgs.c_str(),
+                          written ? "requested" : "request not written");
+            }
+            return;
+        }
         char buffer[1024];
         char* p       = buffer;
         char* bufferEnd = buffer + sizeof(buffer) - 1;

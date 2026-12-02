@@ -577,7 +577,9 @@ void configure() {
     const bool requested = strength > 0;
     if (requested) g_strength.store(strength, std::memory_order_relaxed);
     g_enabled.store(requested, std::memory_order_relaxed);
-    log("glass: GPU blur strength %u at launch", unsigned(strength));
+    log("glass: GPU blur strength %u at launch, frame %ux%u", unsigned(strength),
+        unsigned(ult::DefaultFramebufferWidth ? ult::DefaultFramebufferWidth : 448),
+        unsigned(ult::DefaultFramebufferHeight ? ult::DefaultFramebufferHeight : 720));
 #if IS_OVERLAY_APPLET_DIRECTIVE || IS_LAUNCHER_DIRECTIVE
     // Переключатель щёлкают, пока работают меню Ryzhand (он в его настройках темы) и системный апплет (тот живёт до
     // выключения консоли): у них видеочип готовится и при выключенном «Размытии GPU», и стекло включается на лету

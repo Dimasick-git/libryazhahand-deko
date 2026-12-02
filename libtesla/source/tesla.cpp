@@ -659,6 +659,8 @@ namespace hlp {
              * never re-arm the window (no self-perpetuation). */
             ult::foregroundReassertStartTick.store(
                 enabled ? armGetSystemTick() : 0, std::memory_order_release);
+            // Показ и уход окна заводят или гасят захват сами: без игры он не повторяется (повторяет только закрытие панели).
+            dock::reassertWithoutGame.store(false, std::memory_order_release);
         }
 
     #if IS_OVERLAY_APPLET_DIRECTIVE
