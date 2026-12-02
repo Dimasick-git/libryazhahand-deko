@@ -17467,9 +17467,31 @@ namespace tsl {
         // Файл не открылся, потому что его нет (а не потому, что сосед держит его открытым).
         inline bool fileMissing() { return errno == ENOENT; }
 
+        // Перезагрузка и выключение из меню снимают «sdmc» (fsdevUnmountAll в потоке команды), а окна читают и пишут
+        // свои файлы через newlib из потока ввода: чтение посреди снятия падает в _read_r (devoptab NULL + 0x28).
+        // Пока выключение в пути (powerOffPending), функции окон карту не трогают; drainSd() ждёт начатые обращения.
+        inline std::atomic<int> sdUsers{0};
+        struct SdUse {
+            bool ok;
+            SdUse() {
+                sdUsers.fetch_add(1);                // seq_cst — в паре с барьером в drainSd()
+                ok = !powerOffPending.load();
+                if (!ok) sdUsers.fetch_sub(1);
+            }
+            ~SdUse() { if (ok) sdUsers.fetch_sub(1); }
+            SdUse(const SdUse&) = delete;
+            SdUse& operator=(const SdUse&) = delete;
+        };
+        // Меню (quietForPowerOff), после powerOffPending = true и до fsdevUnmountAll: до 200 мс на начатое.
+        inline void drainSd() {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            for (int i = 0; i < 200 && sdUsers.load() > 0; ++i) svcSleepThread(1'000'000ULL);
+        }
+
         // Есть ли файл — без открытия: stat из libnx открывает файл ради размера, и пока он открыт, сосед не может его ни
         // записать, ни стереть (так запрос второму загрузчику не стёрся, и оверлей поднялся справа дважды).
         inline bool fileExists(const char* path) {
+            SdUse sd; if (!sd.ok) return false;
             FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc");
             if (!fs) return ult::isFile(path);
             if (std::strncmp(path, "sdmc:", 5) == 0) path += 5;
@@ -17564,6 +17586,7 @@ namespace tsl {
         inline u64 handoffUntilNs = 0;   // главный поток: ждём соседа до этого времени
 
         inline void announceHandoff(bool switching) {
+            SdUse sd; if (!sd.ok) return;
             if (overlayAppletMode || docked() || !switching || !buttons.load(std::memory_order_acquire)) return;
             char text[32];
             const int n = std::snprintf(text, sizeof(text), "%llu",
@@ -17580,6 +17603,7 @@ namespace tsl {
         }
 
         inline bool handoffFresh(u64 nowNs) {
+            SdUse sd; if (!sd.ok) return false;
             if (!fileExists(HandoffPath)) return false;
             unsigned long long tick = 0;
             if (FILE* f = std::fopen(HandoffPath, "r")) {
@@ -17677,6 +17701,7 @@ namespace tsl {
         }
 
         inline void prepareFlagsDir() {
+            SdUse sd; if (!sd.ok) return;
             static bool ready = false;
             if (ready) return;
             ult::createDirectory(FlagsDir);
@@ -17684,6 +17709,7 @@ namespace tsl {
         }
 
         inline bool writeOwn() {
+            SdUse sd; if (!sd.ok) return false;
             if (!ownOpen.load(std::memory_order_acquire))
                 return std::remove(ownPath()) == 0 || fileMissing();
             prepareFlagsDir();
@@ -17709,6 +17735,7 @@ namespace tsl {
 
         // Чужие окна из файлов; файл остался от процесса, которого уже нет (перезапуск, сбой), — окна нет.
         inline void readOther() {
+            SdUse sd; if (!sd.ok) return;
             for (int i = 0; i < OtherCount; ++i) {
                 const OtherSpec spec = otherSpec(i);
                 unsigned long long pid = 0, serial = 0;
@@ -17743,6 +17770,7 @@ namespace tsl {
 
         // Фоновый поток, каждый проход: своё окно — в файл, чужие — из файлов.
         inline u32 service(u64 nowNs) {
+            SdUse sd; if (!sd.ok) return 0;
             if (!active()) return 0;
             if (const u8 side = savedSide.exchange(0, std::memory_order_acq_rel))
                 ult::setIniFileValue(ult::RYZHAND_CONFIG_INI_PATH, ult::RYZHAND_PROJECT_NAME, "right_alignment",
@@ -17834,6 +17862,7 @@ namespace tsl {
         // Выход процесса: своего окна больше нет. Файл — всегда: окно могли спрятать прямо перед выходом (запуск другого
         // оверлея), и фоновый поток, уже остановленный, его не стёр.
         inline void removeRetrying(const char* path) {
+            SdUse sd; if (!sd.ok) return;
             for (int i = 0; i < 20 && std::remove(path) != 0 && !fileMissing(); ++i) svcSleepThread(10'000'000ULL);
         }
 
@@ -17866,6 +17895,7 @@ namespace tsl {
 
         // Запрос загрузчику: строка пути оверлея и строка аргументов.
         inline bool writeRequest(const char* path, const std::string& ovlPath, const std::string& args) {
+            SdUse sd; if (!sd.ok) return false;
             prepareFlagsDir();
             FILE* f = std::fopen(path, "w");
             if (!f) return false;
@@ -17875,6 +17905,7 @@ namespace tsl {
         }
 
         inline bool takeRequest(const char* path, std::string& ovlPath, std::string& args) {
+            SdUse sd; if (!sd.ok) return false;
             FILE* f = std::fopen(path, "r");
             if (!f) return false;
             char line[768];
@@ -17920,6 +17951,7 @@ namespace tsl {
 
         // Оверлей в первом (second=false) или втором загрузчике; пусто — никакого (процесса нет или файл старый).
         inline std::string runningIn(bool second) {
+            SdUse sd; if (!sd.ok) return {};
             FILE* f = std::fopen(second ? RunningPathB : RunningPathA, "r");
             if (!f) return {};
             unsigned long long pid = 0;
@@ -17933,6 +17965,7 @@ namespace tsl {
         }
 
         inline void publishRunning() {
+            SdUse sd; if (!sd.ok) return;
         #if IS_LAUNCHER_DIRECTIVE
             // Ryzhand: argv[0] у него — имя прошлого оверлея (загрузчик оставляет его для прыжка по списку), не своё. Слева
             // сейчас меню, а не оверлей, — файла нет.
@@ -17953,6 +17986,7 @@ namespace tsl {
         // Иначе файл первого загрузчика оставался, а его процесс жив — оверлей числился открытым слева: плитка его не
         // открывала («already open on the left»), а тот же оверлей справа ждал его ухода до 3 с.
         inline void removeEvenUnmounted(const char* path) {
+            SdUse sd; if (!sd.ok) return;
             if (fsdevGetDeviceFileSystem("sdmc")) {
                 removeRetrying(path);
                 return;
@@ -17974,6 +18008,7 @@ namespace tsl {
 
         // Второй загрузчик повис (оверлей застрял на запуске) — снять его.
         inline void terminateSecond() {
+            SdUse sd; if (!sd.ok) return;
             Result rc = pmshellInitialize();
             if (R_SUCCEEDED(rc)) {
                 rc = pmshellTerminateProgram(DockLoaderId);
@@ -17987,6 +18022,7 @@ namespace tsl {
         // Первый загрузчик запускает оверлей, а тот же самый открыт в меню HOME — закрыть его там (DOCK_CLOSE), не закрылся
         // за 1,5 с — снять второй загрузчик.
         inline void freeSameInSecond() {
+            SdUse sd; if (!sd.ok) return;
         #if IS_LAUNCHER_DIRECTIVE
             return;   // Ryzhand: имя в argv[0] у него чужое, а сам он справа не бывает
         #endif
@@ -18025,6 +18061,7 @@ namespace tsl {
         // не запущен — запустить; уже держит оверлей — тот сам уступит место. Ждём, что запрос взяли (файл исчезает): не
         // взяли за 2 с (нет памяти, сбой) — ничего не переезжает, оверлей остаётся, где был.
         inline bool openInHomeMenu(const std::string& path, const std::string& args) {
+            SdUse sd; if (!sd.ok) return false;
             if (!writeRequest(DockRequestPath, path, args)) return false;
             u64 pid = 0;
             if (R_SUCCEEDED(pmdmntGetProcessId(&pid, DockLoaderId)) && pid != 0) {
@@ -18072,6 +18109,7 @@ namespace tsl {
 
         // Переезд окна в меню HOME.
         inline bool requestDock() {
+            SdUse sd; if (!sd.ok) return false;
             return openInHomeMenu(ult::OVERLAY_PATH + lastOverlayFilename, selfArgs());
         }
 
@@ -18113,6 +18151,7 @@ namespace tsl {
 
         // 1 — сделано, 0 — не записалось, -1 — места нет (шесть плиток).
         inline int setTilePinned(const std::string& file, const std::string& label, bool pinned) {
+            SdUse sd; if (!sd.ok) return 0;
             auto tiles = readTiles();
             auto it = std::find_if(tiles.begin(), tiles.end(), [&](const auto& tile) { return tile.first == file; });
             if (pinned) {
@@ -18161,6 +18200,7 @@ namespace tsl {
 
         // Отпустили пункт. true — стал плиткой в меню HOME.
         inline bool endLift(s32 x) {
+            SdUse sd; if (!sd.ok) return false;
             lifting = false;
             std::remove(PinDragPath);
             readOther();
@@ -18196,6 +18236,7 @@ namespace tsl {
 
         // Апплет: что тащат в меню HOME (PIN_DRAG) и что бросили (PIN_REQUEST).
         inline bool readPinDrag(std::string& payload, std::string& label) {
+            SdUse sd; if (!sd.ok) return false;
             FILE* f = std::fopen(PinDragPath, "r");
             if (!f) return false;
             char line[512];
@@ -18311,6 +18352,7 @@ namespace tsl {
         // Процесс запустился: свои файлы от прошлого запуска (перезагрузка, сбой) — прочь. pid после перезагрузки бывает
         // тем же, и проверка по нему такой файл не отсеет.
         inline void startup() {
+            SdUse sd; if (!sd.ok) return;
             std::remove(ownPath());
             if (overlayAppletMode) std::remove(HomeHeldPath);
         }
@@ -18318,6 +18360,7 @@ namespace tsl {
         // Апплет: HOME зажат — файл с тиком нажатия, отпущен — файла нет. Для оверлея, которому своё состояние кнопки
         // HOME не приходит.
         inline void publishHomeHeld(bool held) {
+            SdUse sd; if (!sd.ok) return;
             static bool last = false;
             if (held == last) return;
             last = held;
@@ -18334,6 +18377,7 @@ namespace tsl {
 
         // Оверлей: 1 — апплет видит HOME зажатым, 0 — отпущенным, -1 — файл странный или старше 5 с (остался от сбоя).
         inline int homeHeldByApplet(u64 nowTick) {
+            SdUse sd; if (!sd.ok) return 0;
             FILE* f = std::fopen(HomeHeldPath, "r");
             if (!f) return 0;
             unsigned long long tick = 0;
@@ -18365,6 +18409,7 @@ namespace tsl {
         inline constexpr u64 HomeActivateWindowNs = 800'000'000ULL;
 
         inline void announceHomeActivate() {
+            SdUse sd; if (!sd.ok) return;
             prepareFlagsDir();
             u64 pid = 0;
             svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
@@ -18384,6 +18429,7 @@ namespace tsl {
 
         // Событие HOME — от включения состояния кнопки (своего или чужого), а не нажатие? Метку как раз пишут — тоже да.
         inline bool homeFromActivation(u64 nowTick, unsigned long long& pid, u64& agoMs) {
+            SdUse sd; if (!sd.ok) return false;
             FILE* f = std::fopen(HomeActivatePath, "r");
             if (!f) return !fileMissing();
             unsigned long long tick = 0;

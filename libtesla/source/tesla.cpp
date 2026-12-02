@@ -2014,6 +2014,7 @@ void addInfoTable(List* list, std::initializer_list<InfoField> fields) {
 // целый файл с большим номером (sequence — такты с загрузки).
 extern "C" void ryzNativeThemePublish(void) {
     using namespace ryz_native_theme;
+    if (tsl::powerOffPending.load(std::memory_order_acquire)) return;   // «sdmc» снимают перед перезагрузкой
     static Snapshot previous{};
     static bool saved = false;
     static bool bothWritten = false;   // в этом сеансе оба файла уже переписаны (у прошлого сеанса номер больше)
