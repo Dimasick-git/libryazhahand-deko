@@ -132,6 +132,14 @@ namespace ult {
     void Audio::reloadAllSounds() {
         for (uint32_t i = 0; i < static_cast<uint32_t>(SoundType::Count); ++i)
             loadSoundFromWav(static_cast<SoundType>(i), m_soundPaths[i]);
+        // Packs without main_settings.wav: the main settings menu plays settings.wav.
+        constexpr uint32_t kMain = static_cast<uint32_t>(SoundType::MainSettings);
+        if (m_initialized && !m_cachedSounds[kMain].rawBuf)
+            loadSoundFromWav(SoundType::MainSettings, m_soundPaths[static_cast<uint32_t>(SoundType::Settings)]);
+        // Packs without hold.wav: held steps play tick.wav.
+        constexpr uint32_t kHold = static_cast<uint32_t>(SoundType::Hold);
+        if (m_initialized && !m_cachedSounds[kHold].rawBuf)
+            loadSoundFromWav(SoundType::Hold, m_soundPaths[static_cast<uint32_t>(SoundType::Navigate)]);
         // growPlayBuf() is called inside loadSoundFromWav after each load,
         // so m_playBuf is always sized to the current high-water mark.
     }
@@ -272,7 +280,7 @@ namespace ult {
     // Reads WAV → rawBuf (16-bit, native channels, no volume applied).
     // Rejects source rates > 48 kHz. Calls growPlayBuf() after a successful load.
     // Must be called under m_audioMutex.
-    bool Audio::loadSoundFromWav(SoundType type, const char* path) {
+    [[gnu::noinline]] bool Audio::loadSoundFromWav(SoundType type, const char* path) {
         const uint32_t idx = static_cast<uint32_t>(type);
         if (!m_initialized || idx >= static_cast<uint32_t>(SoundType::Count)) return false;
 

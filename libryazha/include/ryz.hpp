@@ -65,6 +65,8 @@ RYZ_OPT_SIZE_PUSH
 RYZ_OPT_SIZE_POP
 
 #include "tsl_utils.hpp"
+#include "glass.hpp"     // апстримное стекло Ultrahand — только интерфейс, всегда выключено
+#include "animated.hpp"  // анимированные обои (.uaw)
 
 //#pragma GCC pop_options
 //#pragma GCC diagnostic pop
