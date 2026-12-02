@@ -293,15 +293,21 @@ inline std::atomic<bool> triggerMainSettingsSound{false};
 inline std::atomic<bool> triggerHoldSound{false};       // held / dragged steps: hold.wav
 // Set around a held-direction repeat step so its navigation feedback uses the hold sound.
 inline std::atomic<bool> navHoldStep{false};
+// Ryzhand: навигация с таймингами Ryzhand 2.5 — повтор через 340 мс (ползунки — через 300 мс), шаг 67 мс с разгоном
+// до 10 мс, прокрутка нажатием — прежняя плавная. Тайминги Switch 2 из Ultrahand 2.6 (повтор через 207 мс, прокрутка
+// за 7 кадров) у Ryzhand ощущаются слишком быстрыми. false — тайминги апстрима как есть.
+inline constexpr bool kRyzClassicNav = true;
 // Hold timing, measured on a Switch 2: repeats start 207 ms after the press,
 // then one every 63.6 ms (15.7/s) for the first second, then speed up as the classic timing.
-inline constexpr u64 kS2HoldDelayNs     = 207'000'000ULL;
-inline constexpr u64 kS2HoldIntervalNs  =  63'600'000ULL;
-inline constexpr u64 kS2SteadyPhaseNs   = 1'000'000'000ULL;
+inline constexpr u64 kS2HoldDelayNs     = kRyzClassicNav ? 340'000'000ULL : 207'000'000ULL;
+inline constexpr u64 kS2HoldIntervalNs  = kRyzClassicNav ?  67'000'000ULL :  63'600'000ULL;
+inline constexpr u64 kS2SteadyPhaseNs   = kRyzClassicNav ? 0ULL : 1'000'000'000ULL;
+// Ползунки и шаговые ручки (удержание влево / вправо).
+inline constexpr u64 kRyzTrackBarHoldDelayNs = kRyzClassicNav ? 300'000'000ULL : kS2HoldDelayNs;
 // Held list navigation (List::holdScroll): a cursor line starts 187 ms after the press and
 // moves at one item height per 63.6 ms through everything (items, gaps, text, tables).
-inline constexpr u64   kS2HoldEngageNs  = 187'000'000ULL;
-inline constexpr float kS2HoldSpeedPxNs = 70.0f / 63'600'000.0f;   // ListItemDefaultHeight per 63.6 ms
+inline constexpr u64   kS2HoldEngageNs  = kRyzClassicNav ? 340'000'000ULL : 187'000'000ULL;
+inline constexpr float kS2HoldSpeedPxNs = 70.0f / (kRyzClassicNav ? 67'000'000.0f : 63'600'000.0f);   // ListItemDefaultHeight per step
 inline std::atomic<bool> suppressNextBackFeedback{false};
 inline std::atomic<bool> disableSound{false};
 inline std::atomic<bool> disableHaptics{false};
@@ -11930,7 +11936,7 @@ namespace tsl {
                         m_offset = m_nextOffset;
                         m_scrollVelocity = 0.0f;
                         m_s2Ease = false;
-                    } else if ((m_s2Ease && m_nextOffset == m_s2EaseTo) || distance <= static_cast<float>(getHeight())) {
+                    } else if (!kRyzClassicNav && ((m_s2Ease && m_nextOffset == m_s2EaseTo) || distance <= static_cast<float>(getHeight()))) {
                         // Press scroll: fixed-length quadratic ease-out (as measured),
                         // restarted from the current offset on a new target.
                         const u64 nowNs = ult::nowNs();
@@ -15030,7 +15036,7 @@ namespace tsl {
                     const u64 holdDuration_ns = currentTime_ns - m_holdStartTime_ns;
             
                     // Repeats start after the Switch 2's hold delay (207 ms, measured).
-                    const u64 initialDelay_ns = kS2HoldDelayNs;
+                    const u64 initialDelay_ns = kRyzTrackBarHoldDelayNs;
                     static constexpr u64 initialInterval_ns = 67000000ULL;
                     static constexpr u64 shortInterval_ns = 10000000ULL;
                     static constexpr u64 transitionPoint_ns = 1000000000ULL;
@@ -15639,7 +15645,7 @@ namespace tsl {
                     const u64 holdDuration_ns = currentTime_ns - m_holdStartTime_ns;
             
                     // Repeats start after the Switch 2's hold delay (207 ms, measured).
-                    const u64 initialDelay_ns = kS2HoldDelayNs;
+                    const u64 initialDelay_ns = kRyzTrackBarHoldDelayNs;
                     static constexpr u64 initialInterval_ns = 67000000ULL;
                     static constexpr u64 shortInterval_ns = 10000000ULL;
                     static constexpr u64 transitionPoint_ns = 1000000000ULL;
@@ -16255,7 +16261,7 @@ namespace tsl {
                         const u64 holdDuration_ns = currentTime_ns - m_holdStartTime_ns;
             
                         // Initial delay before repeating starts (e.g., 300ms)
-                        const u64 initialDelay_ns = kS2HoldDelayNs;   // the Switch 2's hold delay
+                        const u64 initialDelay_ns = kRyzTrackBarHoldDelayNs;   // the Switch 2's hold delay
                         // Calculate interval with acceleration
                         static constexpr u64 initialInterval_ns = 67000000ULL;  // ~67ms
                         static constexpr u64 shortInterval_ns = 10000000ULL;    // ~10ms
