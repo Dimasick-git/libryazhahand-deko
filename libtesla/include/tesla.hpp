@@ -17875,7 +17875,35 @@ namespace tsl {
             for (int i = 0; i < 20 && std::remove(path) != 0 && !fileMissing(); ++i) svcSleepThread(10'000'000ULL);
         }
 
+        // Правое место занято, но не окном: HUD во втором загрузчике (режимы монитора — Mini, Micro, графики). Панель
+        // sys-quick снимает свой слой с экрана, только видя файл правого окна, а у дисплея три окна: без этого кадры HUD
+        // не выводятся (03.12: «мониторы не работают» из правого окна). Поэтому, пока HUD показан, файл правого окна
+        // пишется и для него (кнопок у него нет). Фоновый поток.
+        inline std::atomic<bool> hudPublished{false};
+        inline void publishHudPresence(bool shown) {
+            if (!docked() || active() || shown == hudPublished.load(std::memory_order_acquire)) return;
+            SdUse sd;
+            if (!sd.ok) return;
+            if (!shown) {
+                removeRetrying(DockedWindowPath);
+                hudPublished.store(false, std::memory_order_release);
+                log("HUD on the right hidden: the window file removed");
+                return;
+            }
+            prepareFlagsDir();
+            u64 pid = 0;
+            svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
+            FILE* f = std::fopen(DockedWindowPath, "w");
+            if (!f) return;   // файл занят соседом — следующий проход
+            std::fprintf(f, "%llu %d %d %llu %d\n", static_cast<unsigned long long>(pid), static_cast<int>(1280 - WindowWidth),
+                         static_cast<int>(WindowWidth), static_cast<unsigned long long>(armGetSystemTick()), 0);
+            std::fclose(f);
+            hudPublished.store(true, std::memory_order_release);
+            log("HUD on the right shown: the window file written, the panel gives way");
+        }
+
         inline void clearOwn() {
+            if (hudPublished.exchange(false, std::memory_order_acq_rel)) removeRetrying(DockedWindowPath);
             if (!active()) return;
             ownOpen.store(false, std::memory_order_release);
             removeRetrying(ownPath());
@@ -18647,12 +18675,35 @@ namespace tsl {
             return tid == 0x420000000007E51AULL || tid == 0x420000000007E51CULL || tid == 0x010000000000100CULL;
         }
 
-        // Отдать встроенный датчик: стоп, пауза (hid дорабатывает выборку), потом память; метка — прочь.
-        inline void releaseConsole() {
-            if (!state.consoleReady) return;
+        // Встроенный датчик открыт (hidInitialize/StartSevenSixAxisSensor прошли). Закрывают его два потока: рисующий
+        // (releaseConsole) и фоновый — перед hidExit на кнопке питания: hidExit с открытым датчиком libnx прерывает
+        // процесс (_hidCleanup, ShouldNotHappen; 03.12 так падали меню и sys-quick во сне с водой). Вызовы SevenSixAxis
+        // обоих потоков — под этим замком.
+        inline std::mutex consoleMutex;
+        inline std::atomic<bool> consoleOpen{false};
+
+        // Закрыть датчик, если открыт: стоп, пауза (hid дорабатывает выборку), потом память. Под замком.
+        inline bool closeConsoleLocked() {
+            if (!consoleOpen.exchange(false, std::memory_order_acq_rel)) return false;
             hidStopSevenSixAxisSensor();
             svcSleepThread(40'000'000ULL);
             hidFinalizeSevenSixAxisSensor();
+            return true;
+        }
+
+        // Фоновый поток, перед hidExit (кнопка питания): рисующий поток увидит закрытый датчик и возьмёт его снова.
+        inline void closeConsoleForHidExit() {
+            std::lock_guard<std::mutex> lock(consoleMutex);
+            if (closeConsoleLocked()) dock::log("water: console sensor closed before the HID restart (power button)");
+        }
+
+        // Отдать встроенный датчик; метка — прочь.
+        inline void releaseConsole() {
+            if (!state.consoleReady) return;
+            {
+                std::lock_guard<std::mutex> lock(consoleMutex);
+                closeConsoleLocked();
+            }
             state.consoleReady = false;
             state.console = Feed{};
             if (state.liveSource == 1) state.liveSource = -1;
@@ -18663,6 +18714,7 @@ namespace tsl {
         // Взять встроенный датчик, если он ничей: метка своя, и сосед её не перебил (пишут оба — остаётся последний).
         inline void acquireConsole(u64 now) {
             state.consoleTryTick = now;
+            if (hidReinitInProgress.load(std::memory_order_acquire)) return;   // hid пересоздаётся — через секунду
             const u64 mine = ownPid();
             const u64 owner = ownerPid();
             if (owner && owner != mine && ownerAlive(owner)) return;
@@ -18679,11 +18731,20 @@ namespace tsl {
             if (!written) return;
             svcSleepThread(30'000'000ULL);
             if (ownerPid() != mine) return;
-            Result rc = hidInitializeSevenSixAxisSensor();
-            if (R_SUCCEEDED(rc)) {
-                rc = hidStartSevenSixAxisSensor();
-                if (R_SUCCEEDED(rc)) state.consoleReady = true;
-                else hidFinalizeSevenSixAxisSensor();
+            Result rc;
+            {
+                std::lock_guard<std::mutex> lock(consoleMutex);
+                rc = hidReinitInProgress.load(std::memory_order_acquire) ? MAKERESULT(Module_Libnx, LibnxError_NotInitialized)
+                                                                         : hidInitializeSevenSixAxisSensor();
+                if (R_SUCCEEDED(rc)) {
+                    rc = hidStartSevenSixAxisSensor();
+                    if (R_SUCCEEDED(rc)) {
+                        state.consoleReady = true;
+                        consoleOpen.store(true, std::memory_order_release);
+                    } else {
+                        hidFinalizeSevenSixAxisSensor();
+                    }
+                }
             }
             if (!state.consoleReady) dock::removeRetrying(OwnerPath);
             state.consoleAccel = -1;
@@ -18763,10 +18824,24 @@ namespace tsl {
                 chosen = 0;
                 accel = sample.acceleration;
             }
+            // Датчик закрыл фоновый поток (кнопка питания, hid пересоздаётся) — взять снова через секунду.
+            if (state.consoleReady && !consoleOpen.load(std::memory_order_acquire)) {
+                state.consoleReady = false;
+                state.console = Feed{};
+                if (state.liveSource == 1) state.liveSource = -1;
+                state.consoleTryTick = now;
+            }
             if (state.consoleReady) {
                 HidSevenSixAxisSensorState console{};
                 size_t total = 0;
-                if (R_SUCCEEDED(hidGetSevenSixAxisSensorStates(&console, 1, &total)) && total) {
+                Result readRc;
+                {
+                    std::lock_guard<std::mutex> lock(consoleMutex);
+                    readRc = consoleOpen.load(std::memory_order_acquire)
+                                 ? hidGetSevenSixAxisSensorStates(&console, 1, &total)
+                                 : MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+                }
+                if (R_SUCCEEDED(readRc) && total) {
                     const float* f = console.unk_x18;
                     if (state.consoleAccel < 0) {
                         // Ускорение — та тройка, что по модулю около 1 g (в покое это тяжесть).
@@ -21270,6 +21345,7 @@ namespace tsl {
                 // Правый оверлей: на запуске — показаться; другой на его место или закрыли слева — выйти. И монитор: из
                 // плитки меню HOME (sys-quick) он поднимается во втором загрузчике.
                 if (dock::docked()) {
+                    dock::publishHudPresence(shData->overlayOpen.load(std::memory_order_acquire));
                     switch (dock::dockedFollow(nowNs, shData->overlayOpen.load(std::memory_order_acquire))) {
                         case 1:
                             ueventSignal(&shData->comboEvent);
@@ -22254,6 +22330,8 @@ namespace tsl {
                             hidReinitInProgress.store(true, std::memory_order_seq_cst);
                             svcSleepThread(20'000'000ULL); // 20ms — let feedback thread finish
 
+                            // Встроенный датчик консоли (вода) — закрыть до hidExit: с открытым libnx прерывает процесс.
+                            water::closeConsoleForHidExit();
                             hidExit();
                             if (R_SUCCEEDED(hidInitialize())) {
                                 // hidExit drops the npad configuration: without it the
