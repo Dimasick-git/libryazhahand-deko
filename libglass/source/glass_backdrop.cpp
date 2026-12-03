@@ -83,9 +83,11 @@ void logStats(const char* when) {
     if (!s.reads) return;
     const u64 reads = s.reads;
     glass::log("glass: armed copy %s: %u reads, latch requested %u%%, assembly ahead %u%%, armed before request %u, "
-               "scene switched %u; address re-read failed: own window %u, scene window %u, armed %u, other buffer %u",
+               "scene switched %u; address re-read failed: own window %u, scene window %u, armed %u, other buffer %u; "
+               "moved to another found buffer %u",
                when, s.reads, unsigned(u64(s.requested) * 100 / reads), unsigned(u64(s.assemblyAhead) * 100 / reads),
-               s.armedEarly, s.sceneSwitches, s.refreshOverlay, s.refreshScene, s.refreshArmed, s.refreshOther);
+               s.armedEarly, s.sceneSwitches, s.refreshOverlay, s.refreshScene, s.refreshArmed, s.refreshOther,
+               s.refreshSwitch);
 }
 
 void run(void*) {

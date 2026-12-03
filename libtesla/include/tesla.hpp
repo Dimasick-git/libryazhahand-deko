@@ -489,6 +489,8 @@ extern "C" {
     bool ryzGlassBackdropReady(void) __attribute__((weak));
     // Вода в фоне этого кадра — стеклу: шейдер рисует её между размытым кадром и интерфейсом (tsl::water).
     void ryzGlassSetWater(const float* data, u32 count) __attribute__((weak));
+    // Область стекла этого кадра (пиксели кадра): HUD монитора — рамка HUD, захват и размытие только под ней.
+    void ryzGlassSetRegion(s32 x, s32 y, s32 w, s32 h) __attribute__((weak));
     // Слой сдвинули (окно оверлея перетащили за шапку): новый layerRect для поиска своего окна на экране.
     void ryzGpuSetLayerRect(const float layerRect[4]) __attribute__((weak));
 }
@@ -17678,6 +17680,9 @@ namespace tsl {
             std::atomic<s32>  x{0};
             std::atomic<u64>  serial{0};
             std::atomic<bool> buttons{false};
+            // HUD справа (режим монитора во втором загрузчике, шестое поле файла — 1): файл окна он пишет только затем,
+            // чтобы панель sys-quick сняла слой (у дисплея три окна). Для ввода, кнопок и касаний это не окно.
+            std::atomic<bool> hud{false};
         };
         inline OtherState others[OtherCount];
 
@@ -17859,18 +17864,19 @@ namespace tsl {
             for (int i = 0; i < OtherCount; ++i) {
                 const OtherSpec spec = otherSpec(i);
                 unsigned long long pid = 0, serial = 0;
-                int x = 0, width = 0, claim = 0;
+                int x = 0, width = 0, claim = 0, hud = 0;
                 bool open = false;
                 FILE* f = std::fopen(spec.path, "r");
                 // Файл занят — сосед как раз его пишет — окно какое было.
                 if (!f && !fileMissing()) continue;
                 if (f) {
-                    const int fields = std::fscanf(f, "%llu %d %d %llu %d", &pid, &x, &width, &serial, &claim);
+                    const int fields = std::fscanf(f, "%llu %d %d %llu %d %d", &pid, &x, &width, &serial, &claim, &hud);
                     std::fclose(f);
                     // Недописан (создаётся прямо сейчас) — тоже как было.
                     if (fields < 4) continue;
                     open = true;
                     if (fields < 5) claim = 0;
+                    if (fields < 6) hud = 0;
                 }
                 if (open) {
                     u64 livePid = 0;
@@ -17881,6 +17887,7 @@ namespace tsl {
                     others[i].serial.store(static_cast<u64>(serial), std::memory_order_release);
                     others[i].buttons.store(claim != 0, std::memory_order_release);
                 }
+                others[i].hud.store(open && hud != 0, std::memory_order_release);
                 others[i].open.store(open, std::memory_order_release);
             }
         }
@@ -17944,7 +17951,8 @@ namespace tsl {
                     const bool fresh = !lastOpen || serial != lastSerial;
                     // Чужое окно открылось позже своего — кнопки ему. Кроме меню HOME под правым оверлеем: оно прозрачно.
                     const bool cededPanel = otherSpec(i).panel && (docked() || dockedWindowOpen());
-                    if (open && fresh && serial > mine && !cededPanel) buttons.store(false, std::memory_order_release);
+                    if (open && fresh && serial > mine && !cededPanel && !others[i].hud.load(std::memory_order_acquire))
+                        buttons.store(false, std::memory_order_release);
                     if (fresh && otherSpec(i).panel) events |= PanelOpened;
                 } else if (lastOpen && otherSpec(i).panel) {
                     events |= PanelClosed;
@@ -18006,8 +18014,9 @@ namespace tsl {
             svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
             FILE* f = std::fopen(DockedWindowPath, "w");
             if (!f) return;   // файл занят соседом — следующий проход
-            std::fprintf(f, "%llu %d %d %llu %d\n", static_cast<unsigned long long>(pid), static_cast<int>(1280 - WindowWidth),
-                         static_cast<int>(WindowWidth), static_cast<unsigned long long>(armGetSystemTick()), 0);
+            // Шестое поле 1 — HUD: панель уступает ему место, а для ввода, кнопок и касаний соседей это не окно.
+            std::fprintf(f, "%llu %d %d %llu %d %d\n", static_cast<unsigned long long>(pid), static_cast<int>(1280 - WindowWidth),
+                         static_cast<int>(WindowWidth), static_cast<unsigned long long>(armGetSystemTick()), 0, 1);
             std::fclose(f);
             hudPublished.store(true, std::memory_order_release);
             log("HUD on the right shown: the window file written, the panel gives way");
@@ -18476,16 +18485,21 @@ namespace tsl {
             return false;
         }
 
+        // Открыто ли чужое окно — для ввода, кнопок и касаний; HUD справа окном не считается (dockedWindowOpen — для панели —
+        // его видит).
         inline bool anyOtherOpen() {
             for (int i = 0; i < OtherCount; ++i)
-                if (others[i].open.load(std::memory_order_acquire)) return true;
+                if (others[i].open.load(std::memory_order_acquire) && !others[i].hud.load(std::memory_order_acquire))
+                    return true;
             return false;
         }
 
         // Открыто ли окно оверлея с другой стороны (не панель sys-quick): у левого — правое, у правого — левое.
         inline bool otherOverlayOpen() {
             for (int i = 0; i < OtherCount; ++i)
-                if (!otherSpec(i).panel && others[i].open.load(std::memory_order_acquire)) return true;
+                if (!otherSpec(i).panel && others[i].open.load(std::memory_order_acquire) &&
+                    !others[i].hud.load(std::memory_order_acquire))
+                    return true;
             return false;
         }
 

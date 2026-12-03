@@ -385,6 +385,14 @@ void DirectCapture::release(Pin& pin) {
     pin = {};
 }
 
+void DirectCapture::publishKept() {
+    DcReadGuard guard;
+    for (unsigned i = 0; i < MaxKept; ++i) {
+        const Pin& k = kept_[i];
+        found_[i] = k.map.has_init ? Found{ k.map.id, k.address, uint32_t(k.map.size) } : Found{};
+    }
+}
+
 bool DirectCapture::matchKept(DirectFrame& frame) {
     const uint64_t address = frame.scene.address;
     for (auto& p : kept_) {
@@ -443,6 +451,7 @@ bool DirectCapture::tryId(uint32_t id, DirectFrame& frame) {
         auto& slot = kept_[keptNext_++ % MaxKept];
         release(slot);
         slot = p;
+        publishKept();
         if (!matchKept(frame)) return false;
         lastMatch_ = id;
         neighbor_ = 1;
@@ -561,8 +570,22 @@ bool DirectCapture::refreshAddress(DirectFrame& f) const {
         return false;
     }
     if (address == f.scene.address) return true;
-    // Другой буфер nvmap (свопчейн из отдельных буферов) — остаётся прежний, его найдёт поток.
+    // Другой буфер nvmap (свопчейн игры из отдельных буферов, листается каждый кадр): уже найденный потоком захвата —
+    // сразу к нему; ещё не найденный — кадр без живого фона, его найдёт поток.
     if (address < f.base || address - f.base >= f.allocationBytes) {
+        for (const Found& b : found_) {
+            if (!b.id || address < b.base || address - b.base >= b.size) continue;
+            DirectFrame g = f;
+            g.id = b.id;
+            g.base = b.base;
+            g.allocationBytes = b.size;
+            g.offset = uint32_t(address - b.base);
+            g.scene.address = address;
+            if (!validDirectFrame(g)) break;
+            f = g;
+            ++stats_.refreshSwitch;
+            return true;
+        }
         ++stats_.refreshOther;
         return false;
     }
@@ -672,6 +695,7 @@ void DirectCapture::close() {
         vic_ = ~0u;
     }
     keptNext_ = 0;
+    publishKept();
     ready_ = false;
 }
 
