@@ -70,6 +70,8 @@ constexpr int32_t ScanSlackLines = 2;
 // Столько расхождений подряд — расчёт активной части не про этот дисплей, ждать только конца гашения.
 constexpr uint32_t ScanMissLimit = 16;
 constexpr uint64_t ScanSleepMinNs = 100'000, ScanSleepMaxNs = 4'000'000;
+// Своё окно и сцена — в журнал не больше стольких раз за запуск.
+constexpr unsigned OwnLogs = 6;
 
 }  // namespace
 
@@ -190,6 +192,20 @@ bool DirectCapture::initialize(uint32_t firstOwnId, uint32_t latestOwnId, void* 
 bool DirectCapture::readFrame(DirectFrame& result) {
     uint32_t vicCfg = 0;
     if (!clocks_ || !readSmc(0x70019284, vicCfg) || !(vicCfg & 0x80000000)) return false;
+    bool sawNoOwnPlane = false, sawNoScene = false;
+    // Промахи — в счётчики (журнал «display buffer not found»), под замком чтения: его же берёт stats().
+    struct MissCount {
+        DirectCapture& c;
+        bool& noOwn;
+        bool& noScene;
+        bool found = false;
+        ~MissCount() {
+            if (found || (!noOwn && !noScene)) return;
+            DcReadGuard guard;
+            if (noOwn) ++c.stats_.noOwnPlane;
+            if (noScene) ++c.stats_.noScene;
+        }
+    } missCount{ *this, sawNoOwnPlane, sawNoScene };
     for (unsigned controller = 0; controller < 2; ++controller) {
         auto* regs = dc_[controller];
         // Выключенный по часам контроллер не трогать; проверка каждый раз — док и сон меняют выбор.
@@ -273,13 +289,19 @@ bool DirectCapture::readFrame(DirectFrame& result) {
             sceneLike[i] = true;
         }
         // Своё окно — то из окон размера буфера оверлея, что стоит на месте своего слоя: оверлеев рядом бывает два (слева
-        // и справа), и самое переднее бывало чужим — стекло размывало то, что под соседним окном. Места слоя нет —
-        // самое переднее, как раньше.
+        // и справа), и самое переднее бывало чужим — стекло размывало то, что под соседним окном. При равном месте —
+        // самое переднее (меньше depth — ближе к зрителю; слои оверлеев выше всех): у слоя на весь экран (режимы
+        // монитора, кадр 1280x720) место то же, что у кадра игры или меню HOME с источником того же размера, и ничью
+        // выигрывало окно с меньшим номером — чаще кадр игры; своим окном считалась игра, сценой — сам слой, и фон не
+        // находился (03.12: «в режиме слева не работает размытие, а справа работает»). Места слоя нет — самое переднее.
+        constexpr float PlaceTie = 1.0f / 64.0f;
         int overlay = -1;
+        unsigned overlayCandidates = 0;
         float layerX = 0.5f, layerY = 0.5f, best = 0.0f;
         const bool byPlace = layerCenter(layerX, layerY);
         for (unsigned i = 0; i < 3; ++i) {
             if (!overlayLike[i]) continue;
+            ++overlayCandidates;
             const DcWindow& w = windows[i];
             float score = float(w.depth);
             if (byPlace) {
@@ -290,7 +312,13 @@ bool DirectCapture::readFrame(DirectFrame& result) {
                 const float dx = lx - layerX, dy = ly - layerY;
                 score = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
             }
-            if (overlay < 0 || score < best) {
+            bool better = overlay < 0;
+            if (!better) {
+                const DcWindow& o = windows[overlay];
+                better = byPlace ? (score < best - PlaceTie || (score <= best + PlaceTie && w.depth < o.depth))
+                                 : score < best;
+            }
+            if (better) {
                 overlay = int(i);
                 best = score;
             }
@@ -303,16 +331,34 @@ bool DirectCapture::readFrame(DirectFrame& result) {
         // layer into its output. Without a separate overlay plane that output
         // can contain us; feeding it back into glass creates rapid flickering.
         // Keep the last GPU blur until a separate overlay plane is visible again.
-        if (overlay < 0) continue;
+        if (overlay < 0) {
+            sawNoOwnPlane = true;
+            continue;
+        }
         // Сцена — самая задняя из остальных (больше depth — дальше от зрителя), при равенстве — больше площадь.
+        int sceneIndex = -1;
         bool haveScene = false;
         for (unsigned i = 0; i < 3; ++i) {
             if (!sceneLike[i] || int(i) == overlay) continue;
             const DcWindow& w = windows[i];
             if (!haveScene || w.depth > frame.scene.depth ||
-                (w.depth == frame.scene.depth && w.extentX * w.extentY > frame.scene.extentX * frame.scene.extentY))
+                (w.depth == frame.scene.depth && w.extentX * w.extentY > frame.scene.extentX * frame.scene.extentY)) {
                 frame.scene = w;
+                sceneIndex = int(i);
+            }
             haveScene = true;
+        }
+        if (!haveScene) sawNoScene = true;
+        if (haveScene && ownLogs_ < OwnLogs &&
+            (loggedOwn_ != int(controller * 3 + overlay) || loggedScene_ != int(controller * 3 + sceneIndex))) {
+            ++ownLogs_;
+            loggedOwn_ = int(controller * 3 + overlay);
+            loggedScene_ = int(controller * 3 + sceneIndex);
+            const DcWindow& o = windows[overlay];
+            glass::log("glass: own window %c of DC %u (%ux%u at %u,%u, depth %u, %u of the buffer size), scene window %c "
+                       "(%ux%u, depth %u)",
+                       char('A' + overlay), controller, o.extentX, o.extentY, o.x, o.y, o.depth, overlayCandidates,
+                       char('A' + sceneIndex), frame.scene.srcX, frame.scene.srcY, frame.scene.depth);
         }
         if (haveScene) {
             // Окно оверлея не прочиталось в этот раз — прежнее: слой не двигается, пока оверлей на экране.
@@ -324,6 +370,7 @@ bool DirectCapture::readFrame(DirectFrame& result) {
                 frame.overlayFound = true;
             }
             result = frame;
+            missCount.found = true;
             return true;
         }
     }
@@ -479,19 +526,46 @@ bool DirectCapture::refreshAddress(DirectFrame& f) const {
     // A DC window index is not a persistent surface identity. HOME can reuse
     // that index for a different plane between capture-thread publications.
     // Validate the whole mapping before following even an unchanged address.
-    if (!f.overlayFound || f.overlay.controller != f.scene.controller || f.overlay.index > 2) return false;
-    if (!windowMappingMatches(f.scene, regs) || !windowMappingMatches(f.overlay, regs)) return false;
+    if (!f.overlayFound || f.overlay.controller != f.scene.controller || f.overlay.index > 2) {
+        ++stats_.refreshOverlay;
+        return false;
+    }
+    if (!windowMappingMatches(f.scene, regs)) {
+        ++stats_.refreshScene;
+        return false;
+    }
+    if (!windowMappingMatches(f.overlay, regs)) {
+        ++stats_.refreshOverlay;
+        return false;
+    }
     const unsigned buffer = 0xbc0 + f.scene.index * 0x200;
     const uint64_t assembly = uint64_t(regs[buffer]) | (uint64_t(regs[buffer + 13]) << 32);
     const uint64_t armed = armedAddress(regs, buffer, assembly);
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!armed || !windowMappingMatches(f.scene, regs) || !windowMappingMatches(f.overlay, regs)) return false;
+    if (!armed) {
+        ++stats_.refreshArmed;
+        return false;
+    }
+    if (!windowMappingMatches(f.scene, regs)) {
+        ++stats_.refreshScene;
+        return false;
+    }
+    if (!windowMappingMatches(f.overlay, regs)) {
+        ++stats_.refreshOverlay;
+        return false;
+    }
     const uint64_t address =
         committedAddress(f.scene.controller, f.scene.index, armed, assembly, windowSignature(f.scene), regs);
-    if (!address) return false;
+    if (!address) {
+        ++stats_.refreshArmed;
+        return false;
+    }
     if (address == f.scene.address) return true;
     // Другой буфер nvmap (свопчейн из отдельных буферов) — остаётся прежний, его найдёт поток.
-    if (address < f.base || address - f.base >= f.allocationBytes) return false;
+    if (address < f.base || address - f.base >= f.allocationBytes) {
+        ++stats_.refreshOther;
+        return false;
+    }
     DirectFrame g = f;
     g.offset = uint32_t(address - f.base);
     g.scene.address = address;

@@ -605,15 +605,26 @@ namespace ult {
     
     u16 activeHeaderHeight = 98;
 
+    // Док-режим — по режиму производительности apm. apm — на запрос и сразу прочь (сессию у сервера apm в ptm не держим:
+    // с удержанием игры падали в nn::apm::SetPerformanceConfiguration, 03.12), а ответ — из памяти не дольше секунды:
+    // зовут раз в 300 мс (вылет под TV) и звук, и каждый вызов — это новые сессии apm.
     [[gnu::noinline]] bool consoleIsDocked() {
-        Result rc = apmInitialize();
-        if (R_FAILED(rc)) return false;
-        
-        ApmPerformanceMode perfMode = ApmPerformanceMode_Invalid;
-        rc = apmGetPerformanceMode(&perfMode);
-        apmExit();
-        
-        return R_SUCCEEDED(rc) && (perfMode == ApmPerformanceMode_Boost);
+        static std::atomic<u64> s_checkedNs{0};
+        static std::atomic<bool> s_docked{false};
+        const u64 now = armTicksToNs(armGetSystemTick());
+        const u64 last = s_checkedNs.load(std::memory_order_acquire);
+        if (last != 0 && now - last < 1'000'000'000ULL) return s_docked.load(std::memory_order_acquire);
+
+        bool docked = false;
+        if (R_SUCCEEDED(apmInitialize())) {
+            ApmPerformanceMode perfMode = ApmPerformanceMode_Invalid;
+            const Result rc = apmGetPerformanceMode(&perfMode);
+            apmExit();
+            docked = R_SUCCEEDED(rc) && (perfMode == ApmPerformanceMode_Boost);
+        }
+        s_docked.store(docked, std::memory_order_release);
+        s_checkedNs.store(now ? now : 1, std::memory_order_release);
+        return docked;
     }
 
     std::string getBuildIdAsString() {

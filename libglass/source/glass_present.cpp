@@ -167,6 +167,9 @@ struct State {
     bool blurOn = false;   // «Размытие GPU» на этот кадр: решает ryzGpuBegin, ryzGpuEnd следует ему
     unsigned captureChanges = 0;
     unsigned liveFrames = 0, keptFrames = 0;   // кадры с живым фоном и с прежним размытием — для журнала
+    // Кадры без живого фона по причинам (журнал): нет найденного кадра, адрес не перечитался в начале кадра, буфер не
+    // импортировался, адрес не перечитался перед захватом в конце кадра.
+    unsigned missNoFrame = 0, missRefresh = 0, missSource = 0, missEnd = 0;
     unsigned scanWaits = 0, scanWaitMaxUs = 0; // кадры, где захват ждал начала кадра дисплея, и самое долгое ожидание
     DkMemBlock source = nullptr;
     u32 sourceId = 0;
@@ -800,8 +803,13 @@ extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
     // Силу сменили — список захвата под прежний буфер переписать (видеочип прошлый кадр закончил).
     if (g.blurOn && g.captureList && g.recordedStrength != g_strength.load(std::memory_order_relaxed)) recordCapture();
     backdrop::Frame candidate;
-    g.captureThisFrame = g.blurOn && backdrop::latest(candidate) && backdrop::refresh(candidate) &&
-                         ensureSource(candidate);
+    g.captureThisFrame = false;
+    if (g.blurOn) {
+        if (!backdrop::latest(candidate)) ++g.missNoFrame;
+        else if (!backdrop::refresh(candidate)) ++g.missRefresh;
+        else if (!ensureSource(candidate)) ++g.missSource;
+        else g.captureThisFrame = true;
+    }
     if (g.captureThisFrame) g.frame = candidate;
     const bool paused = g.cachedBlur && !g.captureThisFrame;
     if (g.blurOn && paused != g.capturePaused && g.captureChanges++ < 8)
@@ -829,7 +837,10 @@ extern "C" void ryzGpuEnd(void) {
             ++g.scanWaits;
             if (waitedUs > g.scanWaitMaxUs) g.scanWaitMaxUs = waitedUs;
         }
-        if (!backdrop::refresh(g.frame)) g.captureThisFrame = false;
+        if (!backdrop::refresh(g.frame)) {
+            g.captureThisFrame = false;
+            ++g.missEnd;
+        }
     }
     // Параметры: видеочип прошлый кадр закончил (ryzGpuBegin), блоки некэшируемые — пишутся сразу. Переключатель —
     // каким был в начале кадра: под него Tesla уже нарисовала фон темы.
@@ -880,8 +891,10 @@ extern "C" void ryzGpuEnd(void) {
     if (g.captureThisFrame) ++g.liveFrames;
     else if (g.cachedBlur) ++g.keptFrames;
     if (g.frames == 600 || g.frames == 3600)
-        log("glass: %u frames: live backdrop %u, last blur kept %u, waited for the frame start %u (max %u us)", g.frames,
-            g.liveFrames, g.keptFrames, g.scanWaits, g.scanWaitMaxUs);
+        log("glass: %u frames: live backdrop %u, last blur kept %u, waited for the frame start %u (max %u us); not live: "
+            "no frame %u, address re-read %u, import %u, frame end %u",
+            g.frames, g.liveFrames, g.keptFrames, g.scanWaits, g.scanWaitMaxUs, g.missNoFrame, g.missRefresh,
+            g.missSource, g.missEnd);
 }
 
 // Журнал окон, первый кадр после показа: сколько ждали видеочип и буфер дисплея; отдаётся один раз.
@@ -902,8 +915,10 @@ extern "C" void ryzGpuExit(void) {
     if (!g_job.started) return;
     join();
     if (g.frames)
-        log("glass: exit after %u frames: live backdrop %u, last blur kept %u, waited for the frame start %u (max %u us)",
-            g.frames, g.liveFrames, g.keptFrames, g.scanWaits, g.scanWaitMaxUs);
+        log("glass: exit after %u frames: live backdrop %u, last blur kept %u, waited for the frame start %u (max %u us); "
+            "not live: no frame %u, address re-read %u, import %u, frame end %u",
+            g.frames, g.liveFrames, g.keptFrames, g.scanWaits, g.scanWaitMaxUs, g.missNoFrame, g.missRefresh,
+            g.missSource, g.missEnd);
     destroy();
     if (g_job.attached && ryz::glass::heap::inUse())
         log("exit: %u KiB of GPU memory still held", unsigned(ryz::glass::heap::inUse() >> 10));

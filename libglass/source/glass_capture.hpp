@@ -31,6 +31,11 @@ public:
     // Счётчики для журнала (см. committedAddress).
     struct Stats {
         uint32_t reads = 0, requested = 0, assemblyAhead = 0, armedEarly = 0, sceneSwitches = 0;
+        // Чтение адреса в потоке кадра не прошло: своё окно или окно сцены уже не то, взведённый адрес не прочёлся,
+        // кадр в другом буфере nvmap (его найдёт поток захвата).
+        uint32_t refreshOverlay = 0, refreshScene = 0, refreshArmed = 0, refreshOther = 0;
+        // Поток захвата: окна своего размера на месте слоя нет / окна сцены нет.
+        uint32_t noOwnPlane = 0, noScene = 0;
     };
     Stats stats() const;
 
@@ -57,6 +62,9 @@ private:
     uint32_t firstOwn_ = 0;
     DcWindow lastOverlay_{};                   // окно оверлея с прошлого чтения: на листании его адрес бывает 0
     bool haveOverlay_ = false;
+    // Своё окно и сцена в журнал — при первом выборе и при смене (не больше OwnLogs раз за запуск).
+    int loggedOwn_ = -1, loggedScene_ = -1;
+    unsigned ownLogs_ = 0;
     uint64_t needBytes_ = 0;                   // меньше этого буфер не может держать окно сцены
     volatile uint32_t* dc_[2]{};
     volatile uint32_t* clocks_ = nullptr;

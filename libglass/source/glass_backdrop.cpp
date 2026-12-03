@@ -41,6 +41,11 @@ u64 nsSince(u64 tick) { return armTicksToNs(armGetSystemTick() - tick); }
 uint32_t g_hints[MaxHints] = {};
 unsigned g_hintCount = 0;
 
+// Находки буфера сцены — в журнал не больше стольких раз за запуск.
+constexpr unsigned FoundLogs = 6;
+uint32_t g_loggedId = 0;
+unsigned g_foundLogs = 0;
+
 void loadHints() {
     g_hintCount = 0;
     if (FILE* f = std::fopen(HintsPath, "r")) {
@@ -78,9 +83,9 @@ void logStats(const char* when) {
     if (!s.reads) return;
     const u64 reads = s.reads;
     glass::log("glass: armed copy %s: %u reads, latch requested %u%%, assembly ahead %u%%, armed before request %u, "
-               "scene switched %u",
+               "scene switched %u; address re-read failed: own window %u, scene window %u, armed %u, other buffer %u",
                when, s.reads, unsigned(u64(s.requested) * 100 / reads), unsigned(u64(s.assemblyAhead) * 100 / reads),
-               s.armedEarly, s.sceneSwitches);
+               s.armedEarly, s.sceneSwitches, s.refreshOverlay, s.refreshScene, s.refreshArmed, s.refreshOther);
 }
 
 void run(void*) {
@@ -94,11 +99,21 @@ void run(void*) {
         }
         DirectFrame frame;
         if (g_capture.acquire(frame)) {
+            // Найденный буфер сцены — в журнал при первой находке и смене (поиск без подсказки идёт секундами: по журналу
+            // видно, ждал ли оверлей буфер или кадр не брался по другой причине).
+            if (frame.id != g_loggedId && g_foundLogs < FoundLogs) {
+                ++g_foundLogs;
+                g_loggedId = frame.id;
+                glass::log("glass: display buffer id %u (%u KB) found after %u misses", frame.id,
+                           unsigned(frame.allocationBytes / 1024), misses);
+            }
             misses = 0;
             publish(frame);
             remember(frame.id);
         } else if (++misses == 500) {
-            glass::log("glass: display buffer not found in 500 tries");
+            const DirectCapture::Stats s = g_capture.stats();
+            glass::log("glass: display buffer not found in 500 tries (no own window plane %u, no scene window %u so far)",
+                       s.noOwnPlane, s.noScene);
         }
         if (statsLines < StatsLines && nsSince(statsTick) > StatsNs) {
             statsTick = armGetSystemTick();

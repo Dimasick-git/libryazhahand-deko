@@ -8770,6 +8770,8 @@ namespace tsl {
             None
         };
         
+        class List;   // соседи по списку — рамке выбора (Element::highlightReach)
+
         /**
          * @brief The top level Element of the libtesla UI library
          * @note When creating your own elements, extend from this or one of it's sub classes
@@ -8821,6 +8823,30 @@ namespace tsl {
             virtual bool isItem() const {
                 return m_isItem;
             }
+
+            // Рамка выбора (и вспышка нажатия) выходит за пункт сверху на 5 px, снизу на 6. Соседи-пункты по краю несут
+            // только свои разделители — их рамка накрывала и раньше; а заголовки блоков, пояснения, таблицы и свои элементы
+            // оверлеев держат подписи и черты у самого края, и рамка ложилась на них (03.12: «в блоках, где надписи и
+            // черты, наша обводка выбора залезает некрасиво»). Свободная полоса у верхнего и нижнего края (px) — без
+            // подписей и черт: рамка соседнего пункта заходит не дальше неё (с запасом). Пункты — без ограничений, прочие —
+            // по умолчанию без полосы.
+            static constexpr s32 FreeEdgeAll = 1000;
+            static constexpr s32 HighlightReachTop = 5, HighlightReachBottom = 6;
+            static constexpr s32 HighlightClearance = 2;   // зазор между рамкой и рисунком соседа
+            static constexpr s32 HighlightMaxInset = 8;    // внутрь пункта — не глубже
+            static constexpr s32 GapBelowItem = 8;         // воздух над заголовком блока, что стоит прямо под пунктом
+            virtual s32 freeTopEdge() { return m_isItem ? FreeEdgeAll : 0; }
+            virtual s32 freeBottomEdge() { return m_isItem ? FreeEdgeAll : 0; }
+
+            // Список (у прочих элементов — нет): по нему рамка выбора смотрит соседей.
+            virtual List* asList() { return nullptr; }
+
+            // Ближайший сосед по списку выше (step -1) или ниже (+1) — спрятанные (нулевой высоты) пропускаются; нет —
+            // nullptr. Определены после List.
+            Element* listNeighbor(int step);
+            // Насколько рамка выбора выходит за пункт сверху и снизу (px; отрицательное — внутрь пункта): 5 и 6, а к
+            // соседу, который не пункт, — не дальше его свободной полосы.
+            void highlightReach(s32& top, s32& bottom);
 
             /**
              * @brief Handles focus requesting
@@ -9050,11 +9076,14 @@ namespace tsl {
             virtual void drawClickAnimation(gfx::Renderer *renderer) {
                 if (!m_isItem)
                     return;
+                s32 reachTop, reachBottom;
+                highlightReach(reachTop, reachBottom);
+                const s32 bgTop = HighlightReachTop - reachTop, bgTrim = bgTop + HighlightReachBottom - reachBottom;   // заливка — внутри рамки
                 if (ult::useSelectionBG) {
                     if (ult::useSwitch2Style)
-                        renderer->drawRoundedRect(this->getX() + x - 3, this->getY() + y, this->getWidth() + 6, this->getHeight() + 1, 7, aWithOpacity(selectionBGColor));
+                        renderer->drawRoundedRect(this->getX() + x - 3, this->getY() + y + bgTop, this->getWidth() + 6, this->getHeight() + 1 - bgTrim, 7, aWithOpacity(selectionBGColor));
                     else
-                        renderer->drawRectAdaptive(this->getX() + x + 4, this->getY() + y, this->getWidth() - 8, this->getHeight(), aWithOpacity(selectionBGColor));
+                        renderer->drawRectAdaptive(this->getX() + x + 4, this->getY() + y + bgTop, this->getWidth() - 8, this->getHeight() - bgTrim, aWithOpacity(selectionBGColor));
                 }
                 
                 // Cache time calculation - only compute once
@@ -9091,9 +9120,9 @@ namespace tsl {
                     const float clickBlend = std::max(0.0f, std::min(1.0f,
                         static_cast<float>(this->m_clickAnimationProgress) / static_cast<float>(tsl::style::ListItemHighlightLength)));
                     const Switch2Wheel w2 = blendSwitch2Wheels(makeSwitch2Wheel(), makeSwitch2WheelAlt(), clickBlend);
-                    renderer->drawBorderedRoundedRect(this->getX() + x - 8, this->getY() + y - 5, this->getWidth() + 16, this->getHeight() + 11, 5, 12, a(s_highlightColor), &w2);
+                    renderer->drawBorderedRoundedRect(this->getX() + x - 8, this->getY() + y - reachTop, this->getWidth() + 16, this->getHeight() + reachTop + reachBottom, 5, 12, a(s_highlightColor), &w2);
                 } else {
-                    renderer->drawBorderedRoundedRect(this->getX() + x - 1, this->getY() + y - 5, this->getWidth() + 2, this->getHeight() + 11, 5, 5, a(s_highlightColor));
+                    renderer->drawBorderedRoundedRect(this->getX() + x - 1, this->getY() + y - reachTop, this->getWidth() + 2, this->getHeight() + reachTop + reachBottom, 5, 5, a(s_highlightColor));
                 }
             }
 
@@ -9119,10 +9148,13 @@ namespace tsl {
                 const Color animColor = invertBGClickColor
                     ? tsl::style::color::ColorClickFlashInv
                     : tsl::style::color::ColorClickFlash;
+                s32 reachTop, reachBottom;
+                highlightReach(reachTop, reachBottom);
+                const s32 bgTop = HighlightReachTop - reachTop, bgTrim = bgTop + HighlightReachBottom - reachBottom;   // вспышка — внутри рамки
                 if (ult::useSwitch2Style)
-                    renderer->drawRoundedRect(this->getX() - 3, this->getY(), this->getWidth() + 6, this->getHeight() + 1, 7, aWithOpacity(animColor));
+                    renderer->drawRoundedRect(this->getX() - 3, this->getY() + bgTop, this->getWidth() + 6, this->getHeight() + 1 - bgTrim, 7, aWithOpacity(animColor));
                 else
-                    renderer->drawRectAdaptive(ELEMENT_BOUNDS(this), aWithOpacity(animColor));
+                    renderer->drawRectAdaptive(this->getX(), this->getY() + bgTop, this->getWidth(), this->getHeight() - bgTrim, aWithOpacity(animColor));
             }
 
             // Build this element's Switch 2 cursor wheel for the current frame, easing a
@@ -9258,11 +9290,14 @@ namespace tsl {
                 updateShakeOffset(currentTime_ns);
                 
                 if (this->m_clickAnimationProgress == 0 && !this->m_clickAnimationDrewThisFrame) {
+                    s32 reachTop, reachBottom;
+                    highlightReach(reachTop, reachBottom);
+                    const s32 bgTop = HighlightReachTop - reachTop, bgTrim = bgTop + HighlightReachBottom - reachBottom;   // заливка — внутри рамки
                     if (ult::useSelectionBG) {
                         if (ult::useSwitch2Style)
-                            renderer->drawRoundedRect(this->getX() + x - 3, this->getY() + y, this->getWidth() + 6, this->getHeight() + 1, 7, aWithOpacity(selectionBGColor));
+                            renderer->drawRoundedRect(this->getX() + x - 3, this->getY() + y + bgTop, this->getWidth() + 6, this->getHeight() + 1 - bgTrim, 7, aWithOpacity(selectionBGColor));
                         else
-                            renderer->drawRectAdaptive(this->getX() + x + 4, this->getY() + y, this->getWidth() - 12 +4, this->getHeight(), aWithOpacity(selectionBGColor));
+                            renderer->drawRectAdaptive(this->getX() + x + 4, this->getY() + y + bgTop, this->getWidth() - 12 +4, this->getHeight() - bgTrim, aWithOpacity(selectionBGColor));
                     }
             
                     #if IS_LAUNCHER_DIRECTIVE
@@ -9273,9 +9308,9 @@ namespace tsl {
                         // Command in progress (interpreter running) cross-fades to the
                         // alternate wheel palette; the normal cursor uses the default.
                         const Switch2Wheel w2 = buildSwitch2Wheel(lastInterpreterState, S2_WHEEL_SLOT_HANDLE);
-                        renderer->drawBorderedRoundedRect(this->getX() + x - 8, this->getY() + y - 5, this->getWidth() + 16, this->getHeight() + 11, 5, 12, a(s_highlightColor), &w2);
+                        renderer->drawBorderedRoundedRect(this->getX() + x - 8, this->getY() + y - reachTop, this->getWidth() + 16, this->getHeight() + reachTop + reachBottom, 5, 12, a(s_highlightColor), &w2);
                     } else {
-                        renderer->drawBorderedRoundedRect(this->getX() + x - 1, this->getY() + y - 5, this->getWidth() + 2, this->getHeight() + 11, 5, 5, a(s_highlightColor));
+                        renderer->drawBorderedRoundedRect(this->getX() + x - 1, this->getY() + y - reachTop, this->getWidth() + 2, this->getHeight() + reachTop + reachBottom, 5, 5, a(s_highlightColor));
                     }
                 }
                 
@@ -9484,6 +9519,11 @@ namespace tsl {
                 }
             
             virtual ~TableDrawer() {}
+
+            // Фон таблицы — с 4 px выше её места (рамка фона — с 5), низ фона — на endGap - 4 выше её низа (рамка — на 1
+            // ниже): рамка выбора соседнего пункта на фон не заходит. Без фона рисунок таблицы неизвестен — полос нет.
+            s32 freeTopEdge() override { return hideTableBackground ? 0 : -5; }
+            s32 freeBottomEdge() override { return hideTableBackground ? 0 : static_cast<s32>(endGap) - 5; }
 
             virtual void draw(gfx::Renderer* renderer) override {
 
@@ -10606,6 +10646,8 @@ namespace tsl {
         class List : public Element {
         
         public:
+            List* asList() override { return this; }
+
             List() : Element() {
             
                 // Clear table scrolling flag when list is cleared
@@ -12883,6 +12925,30 @@ namespace tsl {
 
         
 
+        inline Element* Element::listNeighbor(int step) {
+            Element* parent = this->getParent();
+            List* list = parent ? parent->asList() : nullptr;
+            if (!list || step == 0) return nullptr;
+            const s32 index = list->getIndexInList(this);
+            if (index < 0) return nullptr;
+            const s32 last = list->getLastIndex();
+            for (s32 i = index + step; i >= 0 && i <= last; i += step) {
+                Element* e = list->getItemAtIndex(static_cast<u32>(i));
+                if (!e) return nullptr;
+                if (e->getHeight() > 0) return e;
+            }
+            return nullptr;
+        }
+
+        inline void Element::highlightReach(s32& top, s32& bottom) {
+            top = HighlightReachTop;
+            bottom = HighlightReachBottom;
+            if (Element* above = listNeighbor(-1))
+                top = std::max(-HighlightMaxInset, std::min(top, above->freeBottomEdge() - HighlightClearance));
+            if (Element* below = listNeighbor(1))
+                bottom = std::max(-HighlightMaxInset, std::min(bottom, below->freeTopEdge() - HighlightClearance));
+        }
+
         /**
          * @brief A item that goes into a list
          *
@@ -14458,6 +14524,10 @@ namespace tsl {
         
             virtual ~CategoryHeader() {}
 
+            // Подпись и черта — в нижних 33 px заголовка, его нижние 11 px свободны (см. draw).
+            s32 freeTopEdge() override { return std::max<s32>(0, this->getHeight() - 33); }
+            s32 freeBottomEdge() override { return 11; }
+
             // --- new setters ---
             void setValue(const std::string &value, const tsl::Color &color = tsl::headerTextColor) {
                 m_value = value;
@@ -14731,8 +14801,12 @@ namespace tsl {
             explicit CompactCategoryHeader(const std::string& title, bool hasSeparator = true)
                 : CategoryHeader(title, hasSeparator) {}
 
+            // Прямо под пунктом — с воздухом сверху (подпись и черта — у нижнего края заголовка и сдвигаются вниз): рамка
+            // выбора пункта выходит под него на 6 px и ложилась на черту и подпись (03.12).
             void layout(u16, u16, u16, u16) override {
-                this->setBoundaries(this->getX(), this->getY(), this->getWidth(), 33);
+                Element* above = this->listNeighbor(-1);
+                this->setBoundaries(this->getX(), this->getY(), this->getWidth(),
+                                    33 + ((above && above->isItem()) ? GapBelowItem : 0));
             }
         };
 
@@ -14778,11 +14852,11 @@ namespace tsl {
 
                 const s32 railX = getX() + kLeftInset - 10;
                 renderer->drawRoundedRectSingleThreaded(
-                    railX, getY() + kPaddingTop - 11, 2,
+                    railX, getY() + m_gap + kPaddingTop - 11, 2,
                     static_cast<s32>(m_lines.size()) * style::CompactDescriptionLineHeight,
                     1, a(onTextColor));
 
-                s32 baseline = getY() + kPaddingTop;
+                s32 baseline = getY() + m_gap + kPaddingTop;
                 for (const auto& line : m_lines) {
                     renderer->drawString(line, false, getX() + kLeftInset, baseline,
                                          m_fontSize, a(mutedColor));
@@ -14797,8 +14871,20 @@ namespace tsl {
                     rebuildLines(gfx::Renderer::get(), available);
                 }
                 const s32 lineCount = std::max<s32>(1, static_cast<s32>(m_lines.size()));
+                // Прямо под пунктом — с воздухом сверху: рамка выбора пункта выходит под него на 6 px (03.12).
+                Element* above = listNeighbor(-1);
+                m_gap = (above && above->isItem()) ? kGapBelowItem : 0;
                 setBoundaries(getX(), getY(), getWidth(),
-                              kPaddingTop + lineCount * style::CompactDescriptionLineHeight + kPaddingBottom);
+                              m_gap + kPaddingTop + lineCount * style::CompactDescriptionLineHeight + kPaddingBottom);
+            }
+
+            // Черта — с kPaddingTop - 11, верх букв — с kPaddingTop - 12; снизу — черта до низа строк и хвосты букв.
+            s32 freeTopEdge() override { return m_gap + kPaddingTop - 12; }
+            s32 freeBottomEdge() override {
+                const s32 n = std::max<s32>(1, static_cast<s32>(m_lines.size()));
+                const s32 lh = static_cast<s32>(style::CompactDescriptionLineHeight);
+                const s32 content = std::max(kPaddingTop - 11 + n * lh, kPaddingTop + (n - 1) * lh + 5);
+                return getHeight() - m_gap - content;
             }
 
             bool onClick(u64) override { return false; }
@@ -14809,6 +14895,8 @@ namespace tsl {
             static constexpr s32 kRightInset = 20;
             static constexpr s32 kPaddingTop = 18;
             static constexpr s32 kPaddingBottom = 8;
+            static constexpr s32 kGapBelowItem = 4;
+            s32 m_gap = 0;   // воздух сверху, когда прямо над пояснением пункт
 
             static size_t nextUtf8(const std::string& value, size_t index) {
                 if (index >= value.size()) return value.size();
@@ -15360,6 +15448,9 @@ namespace tsl {
             }
 
             virtual void drawHighlight(gfx::Renderer *renderer) override {
+                s32 reachTop, reachBottom;
+                highlightReach(reachTop, reachBottom);
+                const s32 bgTop = HighlightReachTop - reachTop, bgTrim = bgTop + HighlightReachBottom - reachBottom;   // заливка — внутри рамки
                 
                 const u64 currentTime_ns = ult::nowNs();
                 const double time_seconds = static_cast<double>(currentTime_ns) / 1000000000.0;
@@ -15393,9 +15484,9 @@ namespace tsl {
                 if (!m_drawFrameless) {
                     if (ult::useSelectionBG) {
                         if (ult::useSwitch2Style)
-                            renderer->drawRoundedRect(this->getX() + x + 16, this->getY() + y, this->getWidth() - 9, this->getHeight() + 1, 7, aWithOpacity(selectionBGColor));
+                            renderer->drawRoundedRect(this->getX() + x + 16, this->getY() + y + bgTop, this->getWidth() - 9, this->getHeight() + 1 - bgTrim, 7, aWithOpacity(selectionBGColor));
                         else
-                            renderer->drawRectAdaptive(this->getX() + x +19, this->getY() + y, this->getWidth()-11-4, this->getHeight(), aWithOpacity(selectionBGColor));
+                            renderer->drawRectAdaptive(this->getX() + x +19, this->getY() + y + bgTop, this->getWidth()-11-4, this->getHeight() - bgTrim, aWithOpacity(selectionBGColor));
                     }
                     if (ult::useSwitch2Style) {
                         const bool isUnlocked = m_unlockedTrackbar || ult::allowSlide.load(std::memory_order_acquire);
@@ -15409,16 +15500,16 @@ namespace tsl {
                         } else {
                             w2 = buildSwitch2Wheel(!isUnlocked, S2_WHEEL_SLOT_BORDER);
                         }
-                        renderer->drawBorderedRoundedRect(this->getX() + x + 11, this->getY() + y - 5, this->getWidth() + 1, this->getHeight() + 11, 5, 12, a(s_highlightColor), &w2);
+                        renderer->drawBorderedRoundedRect(this->getX() + x + 11, this->getY() + y - reachTop, this->getWidth() + 1, this->getHeight() + reachTop + reachBottom, 5, 12, a(s_highlightColor), &w2);
                     } else {
-                        renderer->drawBorderedRoundedRect(this->getX() + x + 18, this->getY() + y - 5, this->getWidth() - 13, this->getHeight() + 11, 5, 5, a(s_highlightColor));
+                        renderer->drawBorderedRoundedRect(this->getX() + x + 18, this->getY() + y - reachTop, this->getWidth() - 13, this->getHeight() + reachTop + reachBottom, 5, 5, a(s_highlightColor));
                     }
                 } else {
                     if (ult::useSelectionBG) {
                         if (ult::useSwitch2Style)
-                            renderer->drawRoundedRect(this->getX() + x + 16, this->getY() + y, this->getWidth() - 9, this->getHeight() + 1, 7, aWithOpacity(clickColor));
+                            renderer->drawRoundedRect(this->getX() + x + 16, this->getY() + y + bgTop, this->getWidth() - 9, this->getHeight() + 1 - bgTrim, 7, aWithOpacity(clickColor));
                         else
-                            renderer->drawRectAdaptive(this->getX() + x +19, this->getY() + y, this->getWidth()-11-4, this->getHeight(), aWithOpacity(clickColor));
+                            renderer->drawRectAdaptive(this->getX() + x +19, this->getY() + y + bgTop, this->getWidth()-11-4, this->getHeight() - bgTrim, aWithOpacity(clickColor));
                     }
                 }
             
@@ -15442,10 +15533,13 @@ namespace tsl {
                 const Color animColor = invertBGClickColor
                     ? tsl::style::color::ColorClickFlashInv
                     : tsl::style::color::ColorClickFlash;
+                s32 reachTop, reachBottom;
+                highlightReach(reachTop, reachBottom);
+                const s32 bgTop = HighlightReachTop - reachTop, bgTrim = bgTop + HighlightReachBottom - reachBottom;   // вспышка — внутри рамки
                 if (ult::useSwitch2Style)
-                    renderer->drawRoundedRect(this->getX() + 16, this->getY(), this->getWidth() - 9, this->getHeight() + 1, 7, aWithOpacity(animColor));
+                    renderer->drawRoundedRect(this->getX() + 16, this->getY() + bgTop, this->getWidth() - 9, this->getHeight() + 1 - bgTrim, 7, aWithOpacity(animColor));
                 else
-                    renderer->drawRect(this->getX() +22, this->getY(), this->getWidth() -22, this->getHeight(), aWithOpacity(animColor));
+                    renderer->drawRect(this->getX() +22, this->getY() + bgTop, this->getWidth() -22, this->getHeight() - bgTrim, aWithOpacity(animColor));
             }
 
             /**
@@ -16517,6 +16611,9 @@ namespace tsl {
             }
             
             virtual void drawHighlight(gfx::Renderer *renderer) override {
+                s32 reachTop, reachBottom;
+                highlightReach(reachTop, reachBottom);
+                const s32 bgTop = HighlightReachTop - reachTop, bgTrim = bgTop + HighlightReachBottom - reachBottom;   // заливка — внутри рамки
                 const u64 currentTime_ns = ult::nowNs();
                 const double timeInSeconds = static_cast<double>(currentTime_ns) / 1000000000.0;
                 progress = ((ult::cos(2.0 * ult::_M_PI * std::fmod(timeInSeconds, 1.0) - ult::_M_PI / 2) + 1.0) / 2.0);
@@ -16594,9 +16691,9 @@ namespace tsl {
                 
                 if (ult::useSelectionBG) {
                     if (ult::useSwitch2Style)
-                        renderer->drawRoundedRect(this->getX() + x + 16, this->getY() + y, this->getWidth() - 9, this->getHeight() + 1, 7, aWithOpacity(m_drawFrameless ? clickColor : selectionBGColor));
+                        renderer->drawRoundedRect(this->getX() + x + 16, this->getY() + y + bgTop, this->getWidth() - 9, this->getHeight() + 1 - bgTrim, 7, aWithOpacity(m_drawFrameless ? clickColor : selectionBGColor));
                     else
-                        renderer->drawRectAdaptive(this->getX() + x +19, this->getY() + y, this->getWidth()-11-4, this->getHeight(), aWithOpacity(m_drawFrameless ? clickColor : selectionBGColor));
+                        renderer->drawRectAdaptive(this->getX() + x +19, this->getY() + y + bgTop, this->getWidth()-11-4, this->getHeight() - bgTrim, aWithOpacity(m_drawFrameless ? clickColor : selectionBGColor));
                 }
                 if (!m_drawFrameless) {
                     if (ult::useSwitch2Style) {
@@ -16612,9 +16709,9 @@ namespace tsl {
                         } else {
                             w2 = buildSwitch2Wheel(!isUnlocked_v2, S2_WHEEL_SLOT_BORDER);
                         }
-                        renderer->drawBorderedRoundedRect(this->getX() + x + 11, this->getY() + y - 5, this->getWidth() + 1, this->getHeight() + 11, 5, 12, a(highlightColor), &w2);
+                        renderer->drawBorderedRoundedRect(this->getX() + x + 11, this->getY() + y - reachTop, this->getWidth() + 1, this->getHeight() + reachTop + reachBottom, 5, 12, a(highlightColor), &w2);
                     } else {
-                        renderer->drawBorderedRoundedRect(this->getX() + x + 18, this->getY() + y - 5, this->getWidth() - 13, this->getHeight() + 11, 5, 5, a(highlightColor));
+                        renderer->drawBorderedRoundedRect(this->getX() + x + 18, this->getY() + y - reachTop, this->getWidth() - 13, this->getHeight() + reachTop + reachBottom, 5, 5, a(highlightColor));
                     }
                 }
                 
@@ -16638,10 +16735,13 @@ namespace tsl {
                 const Color animColor = invertBGClickColor
                     ? tsl::style::color::ColorClickFlashInv
                     : tsl::style::color::ColorClickFlash;
+                s32 reachTop, reachBottom;
+                highlightReach(reachTop, reachBottom);
+                const s32 bgTop = HighlightReachTop - reachTop, bgTrim = bgTop + HighlightReachBottom - reachBottom;   // вспышка — внутри рамки
                 if (ult::useSwitch2Style)
-                    renderer->drawRoundedRect(this->getX() + 16, this->getY(), this->getWidth() - 9, this->getHeight() + 1, 7, aWithOpacity(animColor));
+                    renderer->drawRoundedRect(this->getX() + 16, this->getY() + bgTop, this->getWidth() - 9, this->getHeight() + 1 - bgTrim, 7, aWithOpacity(animColor));
                 else
-                    renderer->drawRect(this->getX() +22, this->getY(), this->getWidth() -22, this->getHeight(), aWithOpacity(animColor));
+                    renderer->drawRect(this->getX() +22, this->getY() + bgTop, this->getWidth() -22, this->getHeight() - bgTrim, aWithOpacity(animColor));
             }
             
             virtual u8 getIndex() {
@@ -21454,11 +21554,10 @@ namespace tsl {
             }
             tsl::hlp::ScopeGuard captureButtonEventGuard([&] { eventClose(&captureButtonPressEvent); });
 
-            // apm stays open while this thread runs: consoleIsDocked() (underscan check every 300 ms,
-            // audio dock check) opens and closes it per call, and with this reference held that is
-            // only a refcount change, not a new session (sm lookup + open + 2 closes).
-            const bool apmHeld = R_SUCCEEDED(apmInitialize());
-            tsl::hlp::ScopeGuard apmGuard([&] { if (apmHeld) apmExit(); });
+            // apm здесь не держится (с синка 2.6.3 держался всё время работы потока — у sys-quick до выключения, у
+            // меню и оверлеев пока они живы): с удержанием игры падали в nn::apm::SetPerformanceConfiguration на
+            // старте (2010-0011, 03.12; без sys-quick шли). consoleIsDocked() берёт apm на запрос и сразу закрывает,
+            // а ответ держит не дольше секунды.
             
         
             // Allow only Player 1 and handheld mode
