@@ -4590,10 +4590,21 @@ namespace tsl {
                 for (s32 x = 0; x < width; ++x) {
                     const float py = surface[x];
                     if (py >= static_cast<float>(height)) continue;
-                    const s32 row = static_cast<s32>(std::floor(py));
-                    blend(x, row, rim, static_cast<float>(row + 1) - py);
-                    blend(x, row + 1, glow, 1.0f);
-                    blend(x, row + 2, glow, 0.5f);
+                    // Кромка в столбце — от середины к левому соседу до середины к правому: на крутой волне столбец
+                    // пересекает поверхность на много пикселей, и строка-другая на столбец рвалась на ступени.
+                    const float l = x > 0 ? 0.5f * (surface[x - 1] + py) : py;
+                    const float r = x + 1 < width ? 0.5f * (surface[x + 1] + py) : py;
+                    const float lo = std::min(l, r), hi = std::max(l, r);
+                    const s32 r0 = static_cast<s32>(std::floor(lo)), r1 = static_cast<s32>(std::floor(hi));
+                    if (r1 <= r0) {
+                        blend(x, r0, rim, static_cast<float>(r0 + 1) - lo);
+                    } else {
+                        blend(x, r0, rim, static_cast<float>(r0 + 1) - lo);
+                        for (s32 row = r0 + 1; row < r1; ++row) blend(x, row, rim, 1.0f);
+                        blend(x, r1, rim, std::max(hi - static_cast<float>(r1), 0.35f));
+                    }
+                    blend(x, r1 + 1, glow, 1.0f);
+                    blend(x, r1 + 2, glow, 0.5f);
                 }
             }
 
@@ -18589,6 +18600,9 @@ namespace tsl {
         inline void setLevel(int value) {
             level.store(value < 0 ? 0 : value >= LevelCount ? LevelCount - 1 : value, std::memory_order_release);
         }
+        // Песок вместо воды (ключ background_sand): тот же уровень, свой рисунок.
+        inline std::atomic<bool> sand{false};
+        inline void setSand(bool on) { sand.store(on, std::memory_order_release); }
 
         struct Particle {
             float x, y, vx, vy, r, phase;
@@ -19149,8 +19163,238 @@ namespace tsl {
             stopSensor();
         }
 
+
+        // ── Песок вместо воды (ключ background_sand Ryzhand; сколько — тот же water_level) ─────────────────────────
+        // «Воксельный» песок: клетки 4x4 px, в клетке песчинка своего оттенка или пусто. Тяжесть — та же, что у воды
+        // (датчик; лёжа песок лежит): песчинка падает по тяжести, упёрлась — съезжает по одной из двух соседних диагоналей,
+        // так держится откос; палец разгребает, рывок подбрасывает верхние. Рисует процессор кубиками — верхняя грань
+        // светлее, бок у пустоты темнее; со стеклом — поверх размытого кадра, как интерфейс.
+        inline constexpr int SandCell = 4;
+        inline constexpr int SandCols = 448 / SandCell, SandRows = 720 / SandCell;
+        inline constexpr float SandStepTime = 1.0f / 90.0f;   // шагов в секунду — 90: падает ~360 px/s
+        struct SandState {
+            u8 cell[SandRows][SandCols] = {};   // 0 — пусто, 1..7 — оттенок; старший бит — уже сдвинута в этом шаге
+            int count = 0;
+            bool poured = false;
+            float clock = 0.0f;
+        };
+        inline SandState sandState;
+
+        inline u8 sandShade() { return static_cast<u8>(1 + static_cast<int>(random01() * 6.99f)); }
+
+        // Насыпать сразу, снизу вверх (первый показ, датчик лежит).
+        inline void sandFillBottom(int target, int cols, int rows) {
+            SandState& s = sandState;
+            for (int y = rows - 1; y >= 0 && s.count < target; --y)
+                for (int x = 0; x < cols && s.count < target; ++x)
+                    if (!s.cell[y][x]) {
+                        s.cell[y][x] = sandShade();
+                        ++s.count;
+                    }
+        }
+
+        inline void sandClear() {
+            std::memset(sandState.cell, 0, sizeof(sandState.cell));
+            sandState.count = 0;
+        }
+
+        // Главное направление падения — ближайшее из восьми к тяжести (0 — вправо, по часовой).
+        inline int sandDirection(float gx, float gy) {
+            const int dir = static_cast<int>(std::lround(std::atan2(gy, gx) / 0.78539816f));
+            return ((dir % 8) + 8) % 8;
+        }
+        inline constexpr int SandDx[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
+        inline constexpr int SandDy[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+
+        // Досыпать или убрать понемногу: новые — у края против тяжести, лишние — с того же края.
+        inline void sandPour(int target, int cols, int rows, int dir) {
+            SandState& s = sandState;
+            int budget = std::max(8, cols / 2);
+            const int pdx = SandDx[dir], pdy = SandDy[dir];
+            while (s.count < target && budget-- > 0) {
+                int x, y;
+                if (pdy != 0) {
+                    x = std::min(cols - 1, static_cast<int>(random01() * static_cast<float>(cols)));
+                    y = pdy > 0 ? 0 : rows - 1;
+                } else {
+                    y = std::min(rows - 1, static_cast<int>(random01() * static_cast<float>(rows)));
+                    x = pdx > 0 ? 0 : cols - 1;
+                }
+                if (s.cell[y][x]) continue;
+                s.cell[y][x] = sandShade();
+                ++s.count;
+            }
+            if (s.count > target) {
+                int remove = std::min(s.count - target, std::max(8, cols / 2));
+                for (int o = 0; o < (pdy != 0 ? rows : cols) && remove > 0; ++o)
+                    for (int i = 0; i < (pdy != 0 ? cols : rows) && remove > 0; ++i) {
+                        const int x = pdy != 0 ? i : (pdx > 0 ? o : cols - 1 - o);
+                        const int y = pdy != 0 ? (pdy > 0 ? o : rows - 1 - o) : i;
+                        if (s.cell[y][x]) {
+                            s.cell[y][x] = 0;
+                            --s.count;
+                            --remove;
+                        }
+                    }
+            }
+        }
+
+        // Шаг: обход от «дна» к «верху» (по главному направлению); сдвинутая песчинка помечена и второй раз не двигается.
+        inline void sandStep(int cols, int rows, int dir) {
+            SandState& s = sandState;
+            const int pdx = SandDx[dir], pdy = SandDy[dir];
+            const int ldir = (dir + 1) % 8, rdir = (dir + 7) % 8;
+            const bool byRows = pdy != 0;
+            const int outerN = byRows ? rows : cols, innerN = byRows ? cols : rows;
+            const bool flip = random01() < 0.5f;
+            auto freeAt = [&](int x, int y) { return x >= 0 && x < cols && y >= 0 && y < rows && !s.cell[y][x]; };
+            for (int o = 0; o < outerN; ++o) {
+                const int a = byRows ? (pdy > 0 ? rows - 1 - o : o) : (pdx > 0 ? cols - 1 - o : o);
+                for (int k = 0; k < innerN; ++k) {
+                    const int i = flip ? innerN - 1 - k : k;
+                    const int x = byRows ? i : a, y = byRows ? a : i;
+                    const u8 g = s.cell[y][x];
+                    if (!g || (g & 0x80)) continue;
+                    int nx = x + pdx, ny = y + pdy;
+                    if (!freeAt(nx, ny)) {
+                        const bool leftFirst = random01() < 0.5f;
+                        const int d1 = leftFirst ? ldir : rdir, d2 = leftFirst ? rdir : ldir;
+                        // Песок держит откос: иногда не съезжает, хотя мог бы.
+                        if (freeAt(x + SandDx[d1], y + SandDy[d1]) && random01() < 0.85f) {
+                            nx = x + SandDx[d1];
+                            ny = y + SandDy[d1];
+                        } else if (freeAt(x + SandDx[d2], y + SandDy[d2]) && random01() < 0.85f) {
+                            nx = x + SandDx[d2];
+                            ny = y + SandDy[d2];
+                        } else {
+                            continue;
+                        }
+                    }
+                    s.cell[ny][nx] = static_cast<u8>(g | 0x80);
+                    s.cell[y][x] = 0;
+                }
+            }
+            for (int y = 0; y < rows; ++y)
+                for (int x = 0; x < cols; ++x) s.cell[y][x] &= 0x7F;
+        }
+
+        // Рывок: верхние песчинки (у края против тяжести) подлетают на 1–3 клетки.
+        inline void sandJolt(int cols, int rows, int dir, float shake) {
+            SandState& s = sandState;
+            const int pdx = SandDx[dir], pdy = SandDy[dir];
+            const int jumps = std::min(80, static_cast<int>(shake * 50.0f));
+            for (int j = 0; j < jumps; ++j) {
+                if (pdy != 0) {
+                    const int x = std::min(cols - 1, static_cast<int>(random01() * static_cast<float>(cols)));
+                    for (int o = 0; o < rows; ++o) {
+                        const int y = pdy > 0 ? o : rows - 1 - o;
+                        if (!s.cell[y][x]) continue;
+                        const int up = 1 + static_cast<int>(random01() * 2.99f);
+                        const int ty = y - pdy * up;
+                        if (ty >= 0 && ty < rows && !s.cell[ty][x]) {
+                            s.cell[ty][x] = s.cell[y][x];
+                            s.cell[y][x] = 0;
+                        }
+                        break;
+                    }
+                } else {
+                    const int y = std::min(rows - 1, static_cast<int>(random01() * static_cast<float>(rows)));
+                    for (int o = 0; o < cols; ++o) {
+                        const int x = pdx > 0 ? o : cols - 1 - o;
+                        if (!s.cell[y][x]) continue;
+                        const int up = 1 + static_cast<int>(random01() * 2.99f);
+                        const int tx = x - pdx * up;
+                        if (tx >= 0 && tx < cols && !s.cell[y][tx]) {
+                            s.cell[y][tx] = s.cell[y][x];
+                            s.cell[y][x] = 0;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Палец разгребает: песчинки рядом с ним сдвигаются от него на клетку за кадр; отпустили — осыплется обратно.
+        inline void sandDig(int cols, int rows, float fx, float fy) {
+            SandState& s = sandState;
+            constexpr int R = 4;
+            const int cx = static_cast<int>(fx) / SandCell, cy = static_cast<int>(fy) / SandCell;
+            for (int y = std::max(0, cy - R); y <= std::min(rows - 1, cy + R); ++y)
+                for (int x = std::max(0, cx - R); x <= std::min(cols - 1, cx + R); ++x) {
+                    const int ddx = x - cx, ddy = y - cy;
+                    if (ddx * ddx + ddy * ddy > R * R || !s.cell[y][x]) continue;
+                    const int sx = ddx > 0 ? 1 : ddx < 0 ? -1 : (random01() < 0.5f ? -1 : 1);
+                    const int sy = ddy > 0 ? 1 : ddy < 0 ? -1 : -1;
+                    const int tx[3] = { x + sx, x + sx, x }, ty[3] = { y + sy, y, y + sy };
+                    for (int c = 0; c < 3; ++c) {
+                        if (tx[c] < 0 || tx[c] >= cols || ty[c] < 0 || ty[c] >= rows || s.cell[ty[c]][tx[c]]) continue;
+                        s.cell[ty[c]][tx[c]] = s.cell[y][x];
+                        s.cell[y][x] = 0;
+                        break;
+                    }
+                }
+        }
+
+        inline void drawSand(gfx::Renderer* renderer, int cols, int rows) {
+            static constexpr Color Shades[8] = { { 0, 0, 0, 0 },    { 14, 11, 6, 15 }, { 13, 10, 5, 15 }, { 15, 12, 7, 15 },
+                                                 { 12, 9, 5, 15 },  { 14, 12, 7, 15 }, { 13, 11, 6, 15 }, { 15, 13, 8, 15 } };
+            const SandState& s = sandState;
+            const Color top = gfx::Renderer::a({ 15, 14, 10, 15 }), side = gfx::Renderer::a({ 10, 7, 4, 15 });
+            Color shade[8];
+            for (int i = 0; i < 8; ++i) shade[i] = gfx::Renderer::a(Shades[i]);
+            for (int y = 0; y < rows; ++y) {
+                for (int x = 0; x < cols; ++x) {
+                    const u8 g = s.cell[y][x] & 0x7F;
+                    if (!g) continue;
+                    const s32 px = x * SandCell, py = y * SandCell;
+                    renderer->drawRect(px, py, SandCell, SandCell, shade[g]);
+                    if (y == 0 || !s.cell[y - 1][x]) renderer->drawRect(px, py, SandCell, 1, top);
+                    if (x + 1 < cols && !s.cell[y][x + 1]) renderer->drawRect(px + SandCell - 1, py + 1, 1, SandCell - 1, side);
+                }
+            }
+        }
+
+        // Кадр песка: тяжесть уже посчитана (state.ax/ay); shake — сила рывка, как у воды.
+        inline void sandFrame(gfx::Renderer* renderer, float width, float height, float dt, int lv, float shake) {
+            SandState& s = sandState;
+            const int cols = std::min(SandCols, static_cast<int>(width) / SandCell);
+            const int rows = std::min(SandRows, static_cast<int>(height) / SandCell);
+            if (cols <= 0 || rows <= 0) return;
+            const int target = static_cast<int>(Fill[lv] * static_cast<float>(cols * rows));
+            // Лёжа (тяжести в плоскости экрана мало) песок лежит: шум датчика его не трогает.
+            const float inPlane = std::sqrt(state.ax * state.ax + state.ay * state.ay);
+            const bool falling = inPlane > 0.3f;
+            const int dir = falling ? sandDirection(state.ax, state.ay) : 2;
+            if (!s.poured || !falling) {
+                s.poured = true;
+                if (s.count < target) sandFillBottom(target, cols, rows);
+            }
+            sandPour(target, cols, rows, dir);
+            if (dt > 0.0f) {
+                const auto& touch = ult::currentTouchState;
+                if (touch.count > 0) {
+                    const float fx = static_cast<float>(touch.touches[0].x) - static_cast<float>(static_cast<s32>(ult::layerEdge));
+                    const float fy = static_cast<float>(touch.touches[0].y);
+                    if (fx >= 0.0f && fx < width && fy >= 0.0f && fy < height) sandDig(cols, rows, fx, fy);
+                }
+                if (falling) {
+                    if (shake > 0.25f) sandJolt(cols, rows, dir, shake);
+                    s.clock += dt;
+                    int n = 0;
+                    while (s.clock >= SandStepTime && n < 4) {
+                        sandStep(cols, rows, dir);
+                        s.clock -= SandStepTime;
+                        ++n;
+                    }
+                    if (n == 4) s.clock = 0.0f;
+                }
+            }
+            drawSand(renderer, cols, rows);
+        }
+
         inline void frame(gfx::Renderer* renderer) {
             const int lv = level.load(std::memory_order_acquire);
+            const bool sandMode = sand.load(std::memory_order_acquire);
             const float width = static_cast<float>(cfg::FramebufferWidth), height = static_cast<float>(cfg::FramebufferHeight);
             const float dx = width / static_cast<float>(Columns);
             const float target = Fill[lv] * height * static_cast<float>(Columns);
@@ -19159,8 +19403,14 @@ namespace tsl {
                 state.volume = target;
                 for (int i = 0; i < Columns; ++i) state.h[i] = state.hPrev[i] = Fill[lv] * height;
             }
+            // Песка нет (выключен или весь убран) — ни датчиков, ни отрисовки; вода тогда не рисуется вовсе.
+            if (sandMode && lv == 0 && sandState.count == 0) {
+                stopSensor();
+                state.lastTick = 0;
+                return;
+            }
             // Воды нет и не наливают — ни датчиков, ни отрисовки.
-            if (lv == 0 && state.volume < 0.5f * static_cast<float>(Columns)) {
+            if (!sandMode && lv == 0 && state.volume < 0.5f * static_cast<float>(Columns)) {
                 if (state.volume != 0.0f) {
                     state.volume = 0.0f;
                     for (int i = 0; i < Columns; ++i)
@@ -19250,6 +19500,11 @@ namespace tsl {
                 fade = fade * fade * (3.0f - 2.0f * fade);
                 state.gn = std::max(state.ay, 0.35f);
                 state.gt = std::clamp(state.ax * fade + edgeG, -SlopeMax * state.gn, SlopeMax * state.gn);
+            }
+            // Песок вместо воды: свой шаг и рисунок; воду видеочипу не отдаём — в кадре её нет.
+            if (sandMode) {
+                sandFrame(renderer, width, height, dt, lv, std::fabs(fastY) + std::fabs(state.ax - ax) * 4.0f);
+                return;
             }
             // Палец в воде: давит ямку в потоке, удар и след — рябью, пузырьки.
             {

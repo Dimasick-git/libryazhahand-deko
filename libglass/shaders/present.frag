@@ -154,6 +154,9 @@ void main()
         const float below = px.y - (H - height);   // > 0 — под поверхностью, px
         // Край воды — переход в полтора пикселя поперёк поверхности (с учётом её наклона), без лесенки.
         const float edgeWidth = 0.75 * sqrt(1.0 + slope * slope);
+        // Расстояние до поверхности по нормали: тонкое у поверхности (кромка, пена, отражение) — по нему, иначе на крутой
+        // волне оно в sqrt(1+s²) раз тоньше поперёк и рвётся на вертикальные штрихи — ступени.
+        const float across = below / sqrt(1.0 + slope * slope);
         const float fo = foamAt(px.x);
         float cover = smoothstep(-edgeWidth, edgeWidth, below) * water.x;
         vec3 w = b;
@@ -173,7 +176,7 @@ void main()
             const vec3 scatter = vec3(0.02, 0.17, 0.30);
             w = seen * transmit + scatter * (1.0 - transmit);
             // Под самой поверхностью — отражение (полное внутреннее): светлая полоса, гаснет за пару десятков пикселей.
-            w = mix(w, vec3(0.62, 0.82, 0.95), 0.28 * exp(-depth / 6.0));
+            w = mix(w, vec3(0.62, 0.82, 0.95), 0.28 * exp(-max(across, 0.0) / 6.0));
             // Каустика — слабый свет на стенке за водой: проявляется ниже поверхности, гаснет в глубину, под волной
             // сдвигается (ярче — выходит сетка, как дно бассейна сверху); лучи света сверху — косые полосы.
             w += vec3(0.55, 0.80, 0.95) * caustic(px + vec2(dev * 24.0, 0.0), t) * 0.12 * smoothstep(4.0, 40.0, depth)
@@ -183,11 +186,11 @@ void main()
             // Кромка: тонкая светлая линия; блики бегут по ней пятнами и ярче на крутых волнах.
             const float sparkle = smoothstep(0.62, 0.95, noise(vec2(px.x * 0.06 + t * 1.3, t * 0.7)));
             const float glint = 0.5 + 0.35 * clamp(abs(dev) * 3.0, 0.0, 1.0) + 0.45 * sparkle;
-            const float rim = exp(-(below * below) / 2.0);
+            const float rim = exp(-(across * across) / 2.0);
             w = mix(w, vec3(0.90, 0.97, 1.0), clamp(rim * glint * 0.85, 0.0, 0.9));
             // Пена — клочья на поверхности и тонким слоем под ней: где ломались волны, куда падали брызги.
             if (fo > 0.02) {
-                const float band = smoothstep(-2.5, 0.5, below) * exp(-depth / 5.0);
+                const float band = smoothstep(-2.5, 0.5, across) * exp(-max(across, 0.0) / 5.0);
                 const float patchy = smoothstep(0.42, 0.78, 0.6 * noise(px * 0.21 + vec2(t * 1.7, 0.0)) +
                                                                 0.6 * noise(px * 0.07 - vec2(0.0, t)));
                 const float f = clamp(fo * band * patchy * 1.4, 0.0, 0.9);
