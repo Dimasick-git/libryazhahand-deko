@@ -22686,13 +22686,13 @@ namespace tsl {
     __attribute__((noinline)) inline void setNextOverlay(const std::string& ovlPath, std::string origArgs) {
         std::lock_guard lk(setNextOverlayMutex);
         // Второй загрузчик (оверлей в меню HOME, справа) следующий оверлей из envSetNextLoad не поднимает: после выхода
-        // оверлея он берёт только DOCK_REQUEST, а без него выходит. Запуск отсюда (режимы монитора, другой оверлей) уходит
-        // первому загрузчику тем же запросом, что возвращает окно из меню HOME: его раз в 300 мс берёт оверлей слева.
-        // Возврат в Ryzhand — ничего не писать: Ryzhand и так в первом загрузчике.
+        // оверлея он берёт только DOCK_REQUEST, а без него выходит. Запуск отсюда (режимы монитора, другой оверлей)
+        // остаётся справа: запрос DOCK_REQUEST — второй загрузчик, выйдя из этого оверлея, поднимет запрошенный на том же
+        // месте. Возврат в Ryzhand — ничего не писать: Ryzhand в первом загрузчике, правое окно просто закроется.
         if (dock::docked()) {
             if (!ovlPath.empty() && ult::getNameFromPath(ovlPath) != "ovlmenu.ovl") {
-                const bool written = dock::writeRequest(dock::UndockRequestPath, ovlPath, origArgs);
-                dock::log("launch from the HOME menu: %s %s -> the first loader (%s)", ovlPath.c_str(), origArgs.c_str(),
+                const bool written = dock::writeRequest(dock::DockRequestPath, ovlPath, origArgs);
+                dock::log("launch from the HOME menu: %s %s -> stays on the right (%s)", ovlPath.c_str(), origArgs.c_str(),
                           written ? "requested" : "request not written");
             }
             return;
