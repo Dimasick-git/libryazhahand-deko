@@ -57,17 +57,21 @@ constexpr unsigned SwapImages = 2;
 constexpr u8 GlassBackgroundAlpha = 6;
 constexpr float GlassSaturation = 1.3f;            // размытие гасит цвет — вернуть
 constexpr float PanelGlassBrightness = 0.35f;      // стекло под подложками и таблицами — темнее, текст не просвечивает
-// Стекло: образ захвата (половина панели) и ступени вдвое меньше; размытие — вниз до последней и обратно (dual Kawase).
+// Стекло: образ захвата (четверть панели) и ступени вдвое меньше; размытие — вниз до последней и обратно (dual Kawase).
+// Образ захвата — четверть кадра оверлея: тексель — участок 4x4 пикселей, захват усредняет в нём 4 точки буфера. До
+// 04.12 была половина — проходы размытия шли по вчетверо большему числу пикселей (при открытом оверлее игры теряли FPS).
+constexpr unsigned BaseShift = 2;
 constexpr unsigned BlurLevels = 5;   // образы: захват и до 4 ступеней вниз; сила берёт первые levels
 // Сила «Размытия GPU» (ключ glass_strength, ползунок в меню): ступеней Kawase и шаг выборки на ступени, в текселях
-// источника. Радиус растёт примерно в 1,3 раза на отметку; 0 — выкл, 5 — по умолчанию (4 образа, шаг 1).
+// источника. Радиус растёт примерно в 1,3 раза на отметку; 0 — выкл, 5 — по умолчанию (3 образа, шаг 1). Образ захвата
+// вдвое меньше прежнего — ступеней на одну меньше при том же радиусе.
 struct BlurStrength {
     u8 levels;
     float spread;
 };
 constexpr BlurStrength Strengths[] = {
-    { 0, 0.0f },  { 2, 1.0f }, { 3, 0.85f }, { 3, 1.25f }, { 4, 0.85f },
-    { 4, 1.0f },  { 4, 1.3f }, { 5, 0.85f }, { 5, 1.15f },
+    { 0, 0.0f },  { 1, 1.0f }, { 2, 0.85f }, { 2, 1.25f }, { 3, 0.85f },
+    { 3, 1.0f },  { 3, 1.3f }, { 4, 0.85f }, { 4, 1.15f },
 };
 constexpr u8 StrengthCount = sizeof(Strengths) / sizeof(Strengths[0]);
 constexpr u8 DefaultStrength = 5;
@@ -93,8 +97,10 @@ u64 nowMs() { return armTicksToNs(armGetSystemTick() - g_t0) / 1'000'000; }
 
 u32 alignUp(u32 v, u32 a) { return (v + a - 1) & ~(a - 1); }
 
-// Образы стекла: захват — половина буфера оверлея, дальше ступени вдвое меньше.
-std::size_t blurBytesFor(u32 width, u32 height) { return std::size_t(width / 2) * (height / 2) * 4 * 4 / 3 + 0x40000; }
+// Образы стекла: захват — четверть буфера оверлея, дальше ступени вдвое меньше.
+std::size_t blurBytesFor(u32 width, u32 height) {
+    return std::size_t(width >> BaseShift) * (height >> BaseShift) * 4 * 4 / 3 + 0x40000;
+}
 
 // Сколько памяти видеочипу нужно под буфер оверлея width x height: transfer memory, буфер интерфейса RGBA4, два образа
 // свопчейна RGBA8, стекло и мелочь (очередь, команды, код, дескрипторы). Панель 448x720 — ~7.7 МБ, полноэкранный
@@ -138,9 +144,23 @@ bool g_regionSet = false;
 constexpr s32 RegionPad = 8;      // запас вокруг области в пикселях кадра (композит берёт соседей линейно)
 constexpr s32 RegionAlign = 16;   // область выравнивается наружу: HUD не дрожит — список захвата не переписывается
 constexpr s32 LevelMargin = 6;    // запас на каждой ступени размытия: проходы читают соседей на ширину размытия
-// Захват не чаще ~30 раз в секунду: размытому фону 33 мс незаметны, а видеочип и шина памяти игры на 60 кадрах
-// разгружаются вдвое (03.12: «лагает при открытом оверлее»).
+// Захват фона — не чаще, чем видно глазу. Без игры (меню HOME) — до ~30 раз в секунду. В игре каждый захват — работа
+// видеочипа, который оверлей делит с игрой: 10 раз в секунду, пока оверлеем пользуются, 5 — без ввода дольше 2 с и в
+// режимах монитора (HUD); между захватами — прошлое размытие (04.12: «при открытом Ryazha-clk FPS падает на 50 %»).
 constexpr u64 CaptureMinIntervalNs = 33'000'000;
+constexpr u64 GameCaptureIntervalNs = 100'000'000;
+constexpr u64 GameIdleCaptureIntervalNs = 200'000'000;
+std::atomic<bool> g_inGame{false};   // темп от главного цикла Tesla (ryzGlassSetPace)
+std::atomic<bool> g_active{true};
+
+u64 captureIntervalNs() {
+    if (!g_inGame.load(std::memory_order_relaxed)) return CaptureMinIntervalNs;
+    return g_active.load(std::memory_order_relaxed) ? GameCaptureIntervalNs : GameIdleCaptureIntervalNs;
+}
+
+// Метки времени видеочипа (16 байт: значение, время в нс): начало и конец захвата, начало и конец композита по образу
+// свопчейна.
+constexpr u32 ReportCaptureStart = 0, ReportCaptureEnd = 16, ReportPresentBase = 32;
 
 // Параметры захвата фона (shaders/capture.frag, Params).
 struct CaptureParams {
@@ -205,6 +225,13 @@ struct State {
     unsigned unchangedFrames = 0;   // кадры, где захват не понадобился (журнал)
     u64 lastCaptureTick = 0;        // когда ушёл прошлый захват
     unsigned throttledFrames = 0;   // кадры с прошлым размытием из-за частоты захвата (журнал)
+    // Замер видеочипа (журнал): метки времени прошлого кадра, сумма и наибольшее время композита и захвата.
+    dk::MemBlock reportMem;
+    int lastSlot = -1;          // образ свопчейна прошлого кадра
+    bool lastCaptured = false;  // прошлый кадр отправил захват
+    u64 presentSumNs = 0, presentMaxNs = 0, captureSumNs = 0, captureMaxNs = 0;
+    unsigned presentTimed = 0, captureTimed = 0, captures = 0;
+    u64 firstFrameTick = 0;
     void* census = nullptr;
 } g;
 
@@ -240,6 +267,7 @@ void destroy() {
         g.census = nullptr;
     }
     if (g.cmdMem) g.cmdMem.destroy();
+    if (g.reportMem) g.reportMem.destroy();
     if (g.captureMem) g.captureMem.destroy();
     if (g.descMem) g.descMem.destroy();
     if (g.paramMem) g.paramMem.destroy();
@@ -351,8 +379,8 @@ bool prepare(u32 width, u32 height) {
     dk::ImageLayout blurLayouts[BlurLevels];
     u32 blurOffsets[BlurLevels] = {}, blurBytes = 0;
     for (unsigned i = 0; i < BlurLevels; ++i) {
-        g.blurW[i] = ((width / 2) + (1u << i) - 1) >> i;
-        g.blurH[i] = ((height / 2) + (1u << i) - 1) >> i;
+        g.blurW[i] = ((width >> BaseShift) + (1u << i) - 1) >> i;
+        g.blurH[i] = ((height >> BaseShift) + (1u << i) - 1) >> i;
         dk::ImageLayoutMaker{g.device}
             .setFlags(DkImageFlags_UsageRender)
             .setFormat(DkImageFormat_RGBA8_Unorm)
@@ -377,7 +405,12 @@ bool prepare(u32 width, u32 height) {
     g.blurParamMem = dk::MemBlockMaker{g.device, DK_MEMBLOCK_ALIGNMENT}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
         .create();
-    if (!g.backdropMem || !g.paramMem || !g.captureParamMem || !g.captureMem || !g.blurParamMem) return false;
+    g.reportMem = dk::MemBlockMaker{g.device, DK_MEMBLOCK_ALIGNMENT}
+        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached)
+        .create();
+    if (!g.backdropMem || !g.paramMem || !g.captureParamMem || !g.captureMem || !g.blurParamMem || !g.reportMem)
+        return false;
+    std::memset(g.reportMem.getCpuAddr(), 0, DK_MEMBLOCK_ALIGNMENT);
     // До первого кадра дисплея фона нет: композит выводит интерфейс как есть.
     std::memset(g.paramMem.getCpuAddr(), 0, PresentUniformBytes);
     std::memset(g.captureParamMem.getCpuAddr(), 0, UniformBytes);
@@ -415,6 +448,7 @@ bool prepare(u32 width, u32 height) {
         const dk::ImageView target{g.swapImages[i]};
         // Процессор писал в буфер интерфейса, видеочип — в фон: дождаться захвата и сбросить кэш текстур.
         g.cmd.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        g.cmd.reportCounter(DkCounter_TimestampPipelineTop, g.reportMem.getGpuAddr() + ReportPresentBase + i * 32);
         g.cmd.bindRenderTargets(&target);
         g.cmd.setViewports(0, { { 0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f } });
         g.cmd.setScissors(0, { { 0, 0, width, height } });
@@ -428,6 +462,7 @@ bool prepare(u32 width, u32 height) {
         g.cmd.bindColorWriteState(dk::ColorWriteState{});
         g.cmd.bindDepthStencilState(dk::DepthStencilState{}.setDepthTestEnable(false));
         g.cmd.draw(DkPrimitive_Triangles, 3, 1, 0, 0);
+        g.cmd.reportCounter(DkCounter_Timestamp, g.reportMem.getGpuAddr() + ReportPresentBase + i * 32 + 16);
         g.lists[i] = g.cmd.finishList();
     }
     // Страница под метку поиска буфера дисплея (DirectCapture создаёт на ней свой nvmap, чтобы узнать свежий номер).
@@ -474,8 +509,8 @@ void blurPass(unsigned level, const dk::Shader& shader, int source) {
     const dk::ImageView target{g.blurImages[level]};
     g.captureCmd.bindRenderTargets(&target);
     g.captureCmd.setViewports(0, { { 0.0f, 0.0f, float(g.blurW[level]), float(g.blurH[level]), 0.0f, 1.0f } });
-    // Только область стекла: пиксель ступени — 2^(level+1) пикселей кадра, плюс запас на ширину размытия.
-    const s32 div = s32(2u << level);
+    // Только область стекла: пиксель ступени — 2^(level+BaseShift) пикселей кадра, плюс запас на ширину размытия.
+    const s32 div = s32((1u << BaseShift) << level);
     const s32* r = g.recordedRegion;
     const s32 x0 = std::max<s32>(0, r[0] / div - LevelMargin), y0 = std::max<s32>(0, r[1] / div - LevelMargin);
     const s32 x1 = std::min<s32>(s32(g.blurW[level]), (r[2] + div - 1) / div + LevelMargin);
@@ -496,6 +531,7 @@ void recordCapture() {
     g.captureCmd.addMemory(g.captureMem, 0, CaptureCommandBytes);
     const DkGpuAddr descAddr = g.descMem.getGpuAddr();
     g.captureCmd.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    g.captureCmd.reportCounter(DkCounter_TimestampPipelineTop, g.reportMem.getGpuAddr() + ReportCaptureStart);
     g.captureCmd.bindImageDescriptorSet(descAddr, 1 + BlurLevels);
     g.captureCmd.bindSamplerDescriptorSet(descAddr + 0x100, 2);
     g.captureCmd.bindStorageBuffer(DkStage_Fragment, 0, dkMemBlockGetGpuAddr(g.source), dkMemBlockGetSize(g.source));
@@ -511,11 +547,50 @@ void recordCapture() {
     g.captureCmd.bindColorWriteState(dk::ColorWriteState{});
     g.captureCmd.bindDepthStencilState(dk::DepthStencilState{}.setDepthTestEnable(false));
     blurPass(0, g.srcFrag, -1);
-    const unsigned levels = s.levels < 2 ? 2u : s.levels > BlurLevels ? BlurLevels : s.levels;
+    const unsigned levels = s.levels < 1 ? 1u : s.levels > BlurLevels ? BlurLevels : s.levels;
     for (unsigned i = 1; i < levels; ++i) blurPass(i, g.downFrag, int(i - 1));
     for (unsigned i = levels - 1; i-- > 0;) blurPass(i, g.upFrag, int(i + 1));
+    g.captureCmd.reportCounter(DkCounter_Timestamp, g.reportMem.getGpuAddr() + ReportCaptureEnd);
     g.recordedStrength = strength;
     g.captureList = g.captureCmd.finishList();
+}
+
+// Метки времени прошлого кадра (его метка конца пришла: видеочип закончил и композит, и отправленный до него захват).
+void readGpuTimes() {
+    const volatile u64* r = static_cast<const volatile u64*>(g.reportMem.getCpuAddr());
+    const auto span = [r](u32 start, u32 end) -> u64 {
+        const u64 a = r[start / 8 + 1], b = r[end / 8 + 1];
+        return (a && b > a && b - a < 1'000'000'000ULL) ? b - a : 0;
+    };
+    if (g.lastSlot >= 0) {
+        const u32 base = ReportPresentBase + u32(g.lastSlot) * 32;
+        if (const u64 ns = span(base, base + 16)) {
+            g.presentSumNs += ns;
+            if (ns > g.presentMaxNs) g.presentMaxNs = ns;
+            ++g.presentTimed;
+        }
+    }
+    if (g.lastCaptured) {
+        if (const u64 ns = span(ReportCaptureStart, ReportCaptureEnd)) {
+            g.captureSumNs += ns;
+            if (ns > g.captureMaxNs) g.captureMaxNs = ns;
+            ++g.captureTimed;
+        }
+        g.lastCaptured = false;
+    }
+}
+
+// Замер для журнала: время видеочипа на кадр (композит; захват с размытием — на каждый захват), кадров и захватов в
+// секунду с первого кадра.
+void logGpuTimes(const char* when) {
+    const u64 ms = g.firstFrameTick ? armTicksToNs(armGetSystemTick() - g.firstFrameTick) / 1'000'000ULL : 0;
+    const u64 span = ms ? ms : 1;
+    log("glass: GPU %s: composite avg %u us (max %u), capture and blur avg %u us (max %u) of %u timed; %u frames and "
+        "%u captures in %u ms (%u fps, %u captures a second)",
+        when, unsigned(g.presentTimed ? g.presentSumNs / g.presentTimed / 1000 : 0), unsigned(g.presentMaxNs / 1000),
+        unsigned(g.captureTimed ? g.captureSumNs / g.captureTimed / 1000 : 0), unsigned(g.captureMaxNs / 1000),
+        g.captureTimed, g.frames, g.captures, unsigned(ms), unsigned(u64(g.frames) * 1000 / span),
+        unsigned(u64(g.captures) * 1000 / span));
 }
 
 // Буфер дисплея этого кадра — импортирован и под него записан список захвата. false — фона в этом кадре нет.
@@ -753,6 +828,13 @@ extern "C" u8 ryzGlassStrength(void) {
 
 // Область стекла этого кадра (пиксели кадра оверлея): зовёт рамка между ryzGpuBegin и ryzGpuEnd; не позвала — весь
 // кадр. HUD монитора — рамка HUD: захват и размытие только под ней.
+// Главный цикл Tesla, каждый кадр: идёт ли игра и пользуются ли оверлеем (ввод за последние 2 с; в режимах монитора —
+// никогда) — от этого темп захвата фона.
+extern "C" void ryzGlassSetPace(bool inGame, bool active) {
+    g_inGame.store(inGame, std::memory_order_relaxed);
+    g_active.store(active, std::memory_order_relaxed);
+}
+
 extern "C" void ryzGlassSetRegion(s32 x, s32 y, s32 w, s32 h) {
     if (w <= 0 || h <= 0) {
         g_regionSet = false;
@@ -857,6 +939,7 @@ extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
             }
         } else {
             g.stalls = 0;
+            readGpuTimes();
         }
     }
     // Буфер дисплея импортируется здесь: видеочип прошлый кадр закончил, список захвата можно переписать.
@@ -925,10 +1008,11 @@ extern "C" void ryzGpuEnd(void) {
         backdrop::Frame probe = g.frame;
         unchanged = backdrop::refresh(probe) && probe.id == g.capturedId && probe.scene.address == g.capturedAddress;
     }
-    // Прошлый захват свежее CaptureMinIntervalNs, область и сила те же — этот кадр с прошлым размытием.
+    // Прошлый захват свежее темпа захвата (captureIntervalNs: без игры 33 мс, в игре 100 и 200 мс), область и сила те же —
+    // этот кадр с прошлым размытием.
     bool throttled = false;
     if (!unchanged && g.captureThisFrame && g.capturedValid && g.cachedBlur && g.lastCaptureTick &&
-        armTicksToNs(armGetSystemTick() - g.lastCaptureTick) < CaptureMinIntervalNs &&
+        armTicksToNs(armGetSystemTick() - g.lastCaptureTick) < captureIntervalNs() &&
         g.capturedStrength == g_strength.load(std::memory_order_relaxed) &&
         std::memcmp(want, g.capturedRegion, sizeof(want)) == 0) {
         throttled = true;
@@ -990,6 +1074,8 @@ extern "C" void ryzGpuEnd(void) {
         g.capturedStrength = g.recordedStrength;
         std::memcpy(g.capturedRegion, g.recordedRegion, sizeof(g.capturedRegion));
         g.lastCaptureTick = armGetSystemTick();
+        g.lastCaptured = true;
+        ++g.captures;
     }
     if (throttled) ++g.throttledFrames;
     else if (unchanged) ++g.unchangedFrames;
@@ -999,6 +1085,8 @@ extern "C" void ryzGpuEnd(void) {
         return;
     }
     g.queue.submitCommands(g.lists[slot]);
+    g.lastSlot = slot;
+    if (!g.firstFrameTick) g.firstFrameTick = armGetSystemTick();
     // Метка конца переноса — до вывода: presentImage отправляет видеочипу всё накопленное, и её тоже. Поставленная
     // после вывода, она ушла бы только со следующим кадром.
     g.queue.signalFence(g.done, true);
@@ -1007,11 +1095,13 @@ extern "C" void ryzGpuEnd(void) {
     ++g.frames;
     if (g.captureThisFrame) ++g.liveFrames;
     else if (g.cachedBlur) ++g.keptFrames;
-    if (g.frames == 600 || g.frames == 3600)
+    if (g.frames == 600 || g.frames == 3600) {
         log("glass: %u frames: live backdrop %u, last blur kept %u, waited for the frame start %u (max %u us); not live: "
             "no frame %u, address re-read %u, import %u, frame end %u; unchanged scene, capture skipped %u, throttled %u",
             g.frames, g.liveFrames, g.keptFrames, g.scanWaits, g.scanWaitMaxUs, g.missNoFrame, g.missRefresh,
             g.missSource, g.missEnd, g.unchangedFrames, g.throttledFrames);
+        logGpuTimes(g.frames == 600 ? "600 frames" : "3600 frames");
+    }
 }
 
 // Журнал окон, первый кадр после показа: сколько ждали видеочип и буфер дисплея; отдаётся один раз.
@@ -1037,6 +1127,7 @@ extern "C" void ryzGpuExit(void) {
             "throttled %u",
             g.frames, g.liveFrames, g.keptFrames, g.scanWaits, g.scanWaitMaxUs, g.missNoFrame, g.missRefresh,
             g.missSource, g.missEnd, g.unchangedFrames, g.throttledFrames);
+    if (g.frames) logGpuTimes("at exit");
     destroy();
     if (g_job.attached && ryz::glass::heap::inUse())
         log("exit: %u KiB of GPU memory still held", unsigned(ryz::glass::heap::inUse() >> 10));

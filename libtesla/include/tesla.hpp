@@ -491,6 +491,8 @@ extern "C" {
     void ryzGlassSetWater(const float* data, u32 count) __attribute__((weak));
     // Область стекла этого кадра (пиксели кадра): HUD монитора — рамка HUD, захват и размытие только под ней.
     void ryzGlassSetRegion(s32 x, s32 y, s32 w, s32 h) __attribute__((weak));
+    // Темп стекла (главный цикл, каждый кадр): идёт ли игра и пользуются ли оверлеем — от этого частота захвата фона.
+    void ryzGlassSetPace(bool inGame, bool active) __attribute__((weak));
     // Слой сдвинули (окно оверлея перетащили за шапку): новый layerRect для поиска своего окна на экране.
     void ryzGpuSetLayerRect(const float layerRect[4]) __attribute__((weak));
 }
@@ -17692,6 +17694,18 @@ namespace tsl {
         inline std::atomic<u64>  ownSerial{0};
         inline std::atomic<u32>  ownVersion{0};
 
+        // Своё окно — режим монитора (HUD, полный режим) в кадре 448x720: в файле окна помечено как HUD (шестое поле 1,
+        // кнопок не заявляет) — для ввода, кнопок и касаний соседей это не окно. Ставит главный поток (показ окна, смена
+        // режима без показа — в обработке ввода), читает фоновый (запись файла).
+        inline std::atomic<bool> ownHud{false};
+        inline bool hudModeNow() {
+        #if IS_STATUS_MONITOR_DIRECTIVE
+            return ::isValidOverlayMode();
+        #else
+            return false;
+        #endif
+        }
+
         // Кнопки у этого окна.
         inline std::atomic<bool> buttons{true};
         // Чужое окно открывалось, пока открыто своё (панели sys-quick — вернуть ввод игре, когда закроется).
@@ -17746,9 +17760,12 @@ namespace tsl {
             return x >= edge && x < edge + WindowWidth;
         }
 
+        // Касание по чужому окну — его. Место HUD (режим монитора, шестое поле файла — 1) — не окно: касание там — мимо окон,
+        // как по игре (03.12: касание игры на месте HUD справа отнимало кнопки у окна слева — управления не было ни у кого).
         inline bool insideOther(s32 x) {
             for (int i = 0; i < OtherCount; ++i) {
-                if (!others[i].open.load(std::memory_order_acquire)) continue;
+                if (!others[i].open.load(std::memory_order_acquire) || others[i].hud.load(std::memory_order_acquire))
+                    continue;
                 const s32 left = others[i].x.load(std::memory_order_acquire);
                 if (x >= left && x < left + WindowWidth) return true;
             }
@@ -17789,6 +17806,7 @@ namespace tsl {
         // Главный поток: окно показали, сдвинули или спрятали.
         inline void publish(bool open) {
             if (!active()) return;
+            ownHud.store(hudModeNow(), std::memory_order_release);
             ownX.store(static_cast<s32>(ult::layerEdge), std::memory_order_release);
             if (open && !ownOpen.load(std::memory_order_acquire)) {
                 shownAtTick = armGetSystemTick();
@@ -17843,10 +17861,12 @@ namespace tsl {
             // Строка одной длины поверх прежней, без обнуления файла: сосед, читающий в этот миг, не увидит пустой файл (и не
             // решит, что окно закрылось).
             char line[64];
-            int n = std::snprintf(line, sizeof(line), "%llu %d %d %llu %d", static_cast<unsigned long long>(pid),
+            // Режим монитора — шестое поле 1 и без кнопок: соседи не держат для него ввод и не отдают ему кнопки.
+            const bool hud = ownHud.load(std::memory_order_acquire);
+            int n = std::snprintf(line, sizeof(line), "%llu %d %d %llu %d %d", static_cast<unsigned long long>(pid),
                                   static_cast<int>(ownX.load(std::memory_order_acquire)), static_cast<int>(WindowWidth),
                                   static_cast<unsigned long long>(ownSerial.load(std::memory_order_acquire)),
-                                  hasButtons() ? 1 : 0);
+                                  (!hud && hasButtons()) ? 1 : 0, hud ? 1 : 0);
             if (n < 0 || n > 62) n = 62;
             std::memset(line + n, ' ', 62 - n);
             line[62] = '\n';
@@ -20423,8 +20443,16 @@ namespace tsl {
                 static bool dockHadButtons = true;
                 static s32 dockStartX = 0, dockStartY = 0, dockStartEdge = 0, dockLastX = 0;
                 static u64 dockStartNs = 0;
+                // Режим монитора сменился без показа окна (полный режим -> меню монитора и назад) — файл окна заново.
+                {
+                    const bool hudNow = dock::hudModeNow();
+                    if (dock::ownHud.exchange(hudNow, std::memory_order_acq_rel) != hudNow)
+                        dock::ownVersion.fetch_add(1, std::memory_order_acq_rel);
+                }
+                // Режим монитора окно пальцем не переносит: удержание и два пальца — его карточкам и HUD.
                 const bool canMove = !overlayAppletMode && !ult::windowedLayerPixelPerfect &&
-                                     !ult::runningInterpreter.load(std::memory_order_acquire);
+                                     !ult::runningInterpreter.load(std::memory_order_acquire) &&
+                                     !dock::ownHud.load(std::memory_order_acquire);
                 // Начатое касание элементы отпускают вне окна — нажатия, в том числе долгого, не будет.
                 auto cancelTouch = [&] {
                     if (oldTouchDetected) {
@@ -23805,6 +23833,10 @@ namespace tsl {
                     }
                 }
                 
+                // Темп в игре: последний ввод (кнопка или касание) и идёт ли игра (pm:dmnt, раз в секунду).
+                u64 paceInputTick = armGetSystemTick();
+                u64 paceAppCheckTick = 0;
+                bool paceInGame = false;
                 while (shData.running.load(std::memory_order_acquire)) {
                     {
                         
@@ -23817,23 +23849,48 @@ namespace tsl {
                         STARTUP_MARK("first frame"); STARTUP_REPORT();   // once (live logging builds)
                         {
                             std::scoped_lock lock(shData.dataMutex);
+                            // Ввод этого кадра; окно спрятано — тоже «сейчас»: показанное окно первые 2 с идёт в полном темпе.
+                            if (shData.keysDownPending || shData.keysHeld || shData.touchState.count > 0 ||
+                                !shData.overlayOpen.load(std::memory_order_acquire))
+                                paceInputTick = armGetSystemTick();
                             if (!overlay->fadeAnimationPlaying()) {
                                 overlay->handleInput(shData.keysDownPending, shData.keysHeld, shData.touchState, shData.joyStickPosLeft, shData.joyStickPosRight);
                             }
                             shData.keysDownPending = 0;
                         }
+                        // Темп стекла и окна в игре (04.12: «при открытом Ryazha-clk FPS падает на 50 %»): каждый кадр оверлея и
+                        // каждый захват фона — работа видеочипа, который оверлей делит с игрой.
+                        bool paceIdleInGame = false;
+                        {
+                            const u64 now = armGetSystemTick();
+                            if (!paceAppCheckTick || armTicksToNs(now - paceAppCheckTick) >= 1'000'000'000ULL) {
+                                u64 appPid = 0;
+                                paceInGame = R_SUCCEEDED(pmdmntGetApplicationProcessId(&appPid)) && appPid != 0;
+                                paceAppCheckTick = now;
+                            }
+                            bool active = armTicksToNs(now - paceInputTick) < 2'000'000'000ULL;
+                        #if IS_STATUS_MONITOR_DIRECTIVE
+                            if (isValidOverlayMode()) active = false;   // ввод режимов монитора — игры, не их
+                        #endif
+                            if (ryzGlassSetPace) ryzGlassSetPace(paceInGame, active);
+                            paceIdleInGame = paceInGame && !active;
+                        }
                     #if !IS_STATUS_MONITOR_DIRECTIVE
                         // Окно без кнопок, пока рядом открыто другое, — около 20 кадров в секунду: ядро 3 одно на все окна,
-                        // а смотрят и жмут в соседнее. Палец на экране — следующий кадр сразу.
-                        if (dock::inactiveBeside() && !overlay->fadeAnimationPlaying()) {
+                        // а смотрят и жмут в соседнее. Палец на экране — следующий кадр сразу. Так же в игре без ввода дольше
+                        // 2 с: кадр оверлея — работа видеочипа игры; кнопка или палец — следующий кадр сразу.
+                        if ((dock::inactiveBeside() || paceIdleInGame) && !overlay->fadeAnimationPlaying()) {
                             for (int slice = 0; slice < 4; ++slice) {
                                 {
                                     std::scoped_lock lock(shData.dataMutex);
                                     if (shData.touchState.count > 0) break;
+                                    if (paceIdleInGame && (shData.keysDownPending || shData.keysHeld)) break;
                                 }
                                 svcSleepThread(8'000'000ULL);
                             }
                         }
+                    #else
+                        (void)paceIdleInGame;
                     #endif
                         #if IS_LAUNCHER_DIRECTIVE
                         if (shouldFireEvent) {

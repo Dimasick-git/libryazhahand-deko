@@ -10,7 +10,7 @@
 // кольца. Всё сглажено по размеру пикселя (fwidth): тонкие линии на наклонной поверхности иначе идут лесенкой.
 layout(location = 0) out vec4 outColor;
 layout(binding = 0) uniform sampler2D uiTex;       // интерфейс, 1:1
-layout(binding = 1) uniform sampler2D backdrop;    // размытый кадр игры в половину панели
+layout(binding = 1) uniform sampler2D backdrop;    // размытый кадр игры в четверть панели
 
 layout(std140, binding = 0) uniform Params {
     vec4 panel;         // xy — 1/ширина, 1/высота панели
