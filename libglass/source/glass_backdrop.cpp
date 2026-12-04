@@ -18,6 +18,13 @@ constexpr u64 StatsNs = 10'000'000'000;    // счётчики взведённ�
 constexpr unsigned StatsLines = 6;
 constexpr u64 IdleNs = 300'000'000;        // оверлей не рисует дольше — спрятан, искать незачем
 constexpr u64 FreshNs = 2'000'000'000;     // столько оверлей на экране без найденного кадра — фон убрать
+// Закрепление чужого буфера держит память его процесса (glass_capture.hpp: releaseUnseen). Буфер не на экране дольше
+// UnseenNs (игра вышла, сверху меню HOME, новый свопчейн) — закрепление снять; оверлей не рисует дольше IdleReleaseNs —
+// снять все. Срок спрятанного длиннее IdleNs: у режимов монитора с частотой 1 Гц кадры идут раз в секунду.
+constexpr u64 UnseenNs = 3'000'000'000;
+constexpr u64 IdleReleaseNs = 2'000'000'000;
+constexpr unsigned ReleaseLogs = 24;       // строк о снятых закреплениях — не больше за запуск
+unsigned g_releaseLogs = 0;
 // Найденные номера буферов сцены — между запусками: пул HOME создаётся на загрузке и держит один номер до
 // перезагрузки, с подсказкой он находится сразу, без перебора чужих буферов.
 constexpr char HintsPath[] = "sdmc:/config/ryazhahand/glass_ids.txt";
@@ -90,15 +97,29 @@ void logStats(const char* when) {
                s.refreshSwitch);
 }
 
+void logReleased(const char* why, unsigned n) {
+    if (g_releaseLogs >= ReleaseLogs) return;
+    ++g_releaseLogs;
+    glass::log("glass: %u capture pins released (%s), pins open %u", n, why, g_capture.keptCount());
+}
+
 void run(void*) {
     unsigned misses = 0, statsLines = 0;
     u64 statsTick = armGetSystemTick();
+    bool idleReleased = true;   // на старте закреплений нет
     while (g_run.load(std::memory_order_acquire)) {
-        // Оверлей спрятан или «Размытие GPU» выключено — регистры дисплея не читаем, буфер не ищем.
-        if (!glass::enabled() || nsSince(g_frameTick.load(std::memory_order_acquire)) > IdleNs) {
+        // Оверлей спрятан или «Размытие GPU» выключено — регистры дисплея не читаем, буфер не ищем. Дольше IdleReleaseNs —
+        // закрепления чужих буферов снять: спрятанный оверлей живёт и после выхода игры.
+        const u64 sinceFrame = nsSince(g_frameTick.load(std::memory_order_acquire));
+        if (!glass::enabled() || sinceFrame > IdleNs) {
+            if (!idleReleased && (!glass::enabled() || sinceFrame > IdleReleaseNs)) {
+                idleReleased = true;
+                if (const unsigned n = g_capture.releaseAll()) logReleased("overlay hidden", n);
+            }
             svcSleepThread(50'000'000);
             continue;
         }
+        idleReleased = false;
         DirectFrame frame;
         if (g_capture.acquire(frame)) {
             // Найденный буфер сцены — в журнал при первой находке и смене (поиск без подсказки идёт секундами: по журналу
@@ -117,6 +138,9 @@ void run(void*) {
             glass::log("glass: display buffer not found in 500 tries (no own window plane %u, no scene window %u so far)",
                        s.noOwnPlane, s.noScene);
         }
+        // Буферы, которых нет на экране дольше UnseenNs, — закрепления снять: так память вышедшей игры возвращается, пока
+        // оверлей на экране (HUD монитора остаётся и в меню HOME).
+        if (const unsigned n = g_capture.releaseUnseen(UnseenNs)) logReleased("off screen for 3 s", n);
         if (statsLines < StatsLines && nsSince(statsTick) > StatsNs) {
             statsTick = armGetSystemTick();
             ++statsLines;
@@ -179,6 +203,10 @@ bool refresh(Frame& frame) {
 uint32_t waitScanSafe(const Frame& frame) {
     return g_started ? g_capture.waitScanSafe(frame.scene.controller, frame.scene.index) : 0;
 }
+
+bool kept(uint32_t id) { return g_started && g_capture.isKept(id); }
+
+unsigned keptCount() { return g_started ? g_capture.keptCount() : 0; }
 
 bool latest(Frame& out) {
     mutexLock(&g_mutex);

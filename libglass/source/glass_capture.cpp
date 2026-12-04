@@ -404,8 +404,48 @@ bool DirectCapture::matchKept(DirectFrame& frame) {
         f.base = p.address;
         if (!validDirectFrame(f)) continue;
         frame = f;
+        p.seenTick = armGetSystemTick();
         return true;
     }
+    return false;
+}
+
+unsigned DirectCapture::releaseUnseen(uint64_t olderThanNs) {
+    const uint64_t now = armGetSystemTick();
+    unsigned n = 0;
+    for (auto& p : kept_) {
+        if (!p.map.has_init || armTicksToNs(now - p.seenTick) < olderThanNs) continue;
+        release(p);
+        ++n;
+    }
+    if (n) publishKept();
+    return n;
+}
+
+unsigned DirectCapture::releaseAll() {
+    unsigned n = 0;
+    for (auto& p : kept_) {
+        if (!p.map.has_init) continue;
+        release(p);
+        ++n;
+    }
+    if (n) publishKept();
+    return n;
+}
+
+unsigned DirectCapture::keptCount() const {
+    DcReadGuard guard;
+    unsigned n = 0;
+    for (const Found& f : found_)
+        if (f.id) ++n;
+    return n;
+}
+
+bool DirectCapture::isKept(uint32_t id) const {
+    if (!id) return false;
+    DcReadGuard guard;
+    for (const Found& f : found_)
+        if (f.id == id) return true;
     return false;
 }
 

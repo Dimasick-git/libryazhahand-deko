@@ -778,6 +778,42 @@ void countFrame() {
     }
 }
 
+// Импорт буфера nvmap чужого процесса (кадр игры, меню HOME) держит его память: пока импорт есть, nvservices не снимает
+// отображение буфера, и после выхода игры её память не возвращается пулу приложений — pm ждёт её и не запускает следующую
+// игру (04.12, Марико: «повторный запуск игры вешает HOS»). Снимаются импорты буферов, которых поток захвата уже не держит
+// (нет на экране дольше 3 с: игра вышла, сверху меню HOME, новый свопчейн), и все — перед сном спрятанного окна.
+constexpr unsigned ImportLogs = 24;   // строк о снятых импортах — не больше за запуск
+unsigned g_importLogs = 0;
+
+unsigned openImports() {
+    unsigned n = 0;
+    for (const auto& s : g.sources)
+        if (s.block) ++n;
+    return n;
+}
+
+// Видеочип прошлый кадр закончил — блоки можно уничтожать. all — все; иначе те, что поток захвата не держит, кроме
+// буфера этого кадра (keepId).
+void dropSources(bool all, u32 keepId) {
+    unsigned n = 0;
+    for (auto& s : g.sources) {
+        if (!s.block || (!all && (s.id == keepId || backdrop::kept(s.id)))) continue;
+        if (s.block == g.source) {
+            g.source = nullptr;
+            g.sourceId = 0;
+            g.captureList = 0;
+        }
+        dkMemBlockDestroy(s.block);
+        s = {};
+        ++n;
+    }
+    if (n && g_importLogs < ImportLogs) {
+        ++g_importLogs;
+        log("glass: %u imports of display buffers released (%s); imports open %u, capture pins open %u", n,
+            all ? "overlay hidden" : "off screen for 3 s", openImports(), backdrop::keptCount());
+    }
+}
+
 // Кадр стекла между кадрами интерфейса (HUD монитора): у игры новый кадр — его захват и композит прежнего интерфейса,
 // вывод. Буфер интерфейса с прошлого кадра не менялся: Tesla рисует в него только между ryzGpuBegin и ryzGpuEnd.
 // Видеочип ещё на прошлом кадре — эта развёртка без кадра стекла (ждать нельзя: впереди кадр интерфейса).
@@ -1040,6 +1076,18 @@ extern "C" bool ryzGlassFollowFrame(void) { return followFrame(); }
 // рамка между ryzGpuBegin и ryzGpuEnd; не позвала — композит по всему кадру.
 extern "C" void ryzGlassSetOutsideClear(bool clear) { g_outsideClear = clear; }
 
+// Главный поток Tesla, перед сном спрятанного окна: импорты буферов чужих процессов — снять все (dropSources). Спрятанный
+// оверлей живёт и после выхода игры, а импорт держит её память. Видеочип не ответил — в следующий раз.
+extern "C" void ryzGlassRelease(void) {
+    if (!openImports()) return;
+    if (g.inFlight) {
+        if (g.done.wait(FrameWaitNs) != DkResult_Success) return;
+        g.inFlight = false;
+        if (!g.queue.isInErrorState()) readGpuTimes();
+    }
+    dropSources(true, 0);
+}
+
 extern "C" void ryzGlassSetRegion(s32 x, s32 y, s32 w, s32 h) {
     if (w <= 0 || h <= 0) {
         g_regionSet = false;
@@ -1173,6 +1221,8 @@ extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
         else g.captureThisFrame = true;
     }
     if (g.captureThisFrame) g.frame = candidate;
+    // Импорты буферов, которых нет на экране, — снять (буфер этого кадра остаётся).
+    dropSources(false, g.captureThisFrame ? candidate.id : 0);
     const bool paused = g.cachedBlur && !g.captureThisFrame;
     if (g.blurOn && paused != g.capturePaused && g.captureChanges++ < 8)
         log(paused ? "glass: capture paused (no committed frame or overlay plane), keeping last GPU blur"
@@ -1318,6 +1368,8 @@ extern "C" void ryzGpuExit(void) {
             g.frames, g.liveFrames, g.keptFrames, g.followFrames, g.followBusy, g.scanWaits, g.scanWaitMaxUs,
             g.missNoFrame, g.missRefresh, g.missSource, g.missEnd, g.unchangedFrames, g.throttledFrames);
     if (g.frames) logGpuTimes("at exit");
+    if (g_job.attached)
+        log("glass: exit: imports open %u, capture pins open %u (released now)", openImports(), backdrop::keptCount());
     destroy();
     if (g_job.attached && ryz::glass::heap::inUse())
         log("exit: %u KiB of GPU memory still held", unsigned(ryz::glass::heap::inUse() >> 10));

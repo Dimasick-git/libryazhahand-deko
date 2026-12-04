@@ -501,6 +501,9 @@ extern "C" {
     bool ryzGlassFollowFrame(void) __attribute__((weak));
     // Кадр рисовал только в области стекла (ryzGlassSetRegion): за ней интерфейс прозрачен — композит только в ней.
     void ryzGlassSetOutsideClear(bool clear) __attribute__((weak));
+    // Перед сном спрятанного окна: импорты буферов чужих процессов (кадры игры) отпустить — спрятанный оверлей живёт и
+    // после выхода игры, а импорт держит её память, и pm не запускает следующую игру.
+    void ryzGlassRelease(void) __attribute__((weak));
     // Слой сдвинули (окно оверлея перетащили за шапку): новый layerRect для поиска своего окна на экране.
     void ryzGpuSetLayerRect(const float layerRect[4]) __attribute__((weak));
 }
@@ -23731,6 +23734,10 @@ namespace tsl {
                 
                 // Wait for events only if no active notification
                 if (!(notification && notification->isActive())) {
+                    // Спрятанное окно не держит буферы чужих процессов: импорты стекла (кадры игры) — отпустить до сна.
+                    // Иначе после выхода игры её память не возвращается пулу приложений, и pm не запускает следующую
+                    // (04.12, Марико: «повторный запуск игры вешает HOS»).
+                    if (ryzGlassRelease) ryzGlassRelease();
                     {
                     #if IS_OVERLAY_APPLET_DIRECTIVE
                         while (shData.running.load(std::memory_order_acquire)) {
