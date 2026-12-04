@@ -1,0 +1,173 @@
+# Author: Dimasick-git
+#
+# Общая подтяжка libryazhahand-deko для оверлеев-потребителей. Вызывается из их .github/workflows/deko-sync.yml.
+#   1. Подмодуль -> вершина deko/main (по https, ключ не нужен: репо открытый).
+#   2. Проверочная сборка скриптом потребителя (вход build).
+#   3. Зелёная — коммит в ботову ветку deko-sync (НЕ в main) и одна issue «ждёт проверки».
+#      В main ветку вливает пушер после прогона круга на консоли: зелёная сборка — ещё не проверка
+#      (02.12 крон sys-quick поднял deko, сборка прошла, а на Марико игры падали в apm).
+#   4. Красная — issue «сломана сборка»; повтор на той же ревизии не плодится.
+# Коммит идёт через GITHUB_TOKEN, поэтому build/release потребителя на нём не запускаются — релиза не будет.
+name: bump-consumer
+
+on:
+  workflow_call:
+    inputs:
+      submodule-path:
+        description: Путь подмодуля libryazhahand в репо потребителя
+        required: true
+        type: string
+      build:
+        description: Bash-скрипт проверочной сборки, выполняется из корня репо потребителя
+        required: true
+        type: string
+      image:
+        description: Контейнер сборки
+        required: false
+        type: string
+        default: devkitpro/devkita64:20251231
+      force-build:
+        description: Собрать, даже если deko не менялась (коммита не будет)
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      changed:
+        description: "'1' — deko ушла вперёд, подтяжка собрана и лежит в ветке deko-sync"
+        value: ${{ jobs.bump.outputs.changed }}
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ inputs.image }}
+    permissions:
+      contents: write
+    env:
+      SUB: ${{ inputs.submodule-path }}
+      DEKO_URL: https://github.com/Dimasick-git/libryazhahand-deko
+    outputs:
+      changed: ${{ steps.bump.outputs.changed }}
+      old: ${{ steps.bump.outputs.old }}
+      new: ${{ steps.bump.outputs.new }}
+      build: ${{ steps.build.outcome }}
+      push: ${{ steps.push.outcome }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Submodules over https
+        shell: bash
+        run: |
+          git config --global --add safe.directory '*'
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --recursive
+
+      - name: Bump libryazhahand to deko main
+        id: bump
+        shell: bash
+        run: |
+          set -euo pipefail
+          OLD=$(git rev-parse "HEAD:$SUB")
+          git -C "$SUB" fetch -q "$DEKO_URL" main
+          NEW=$(git -C "$SUB" rev-parse FETCH_HEAD)
+          echo "old=$OLD" >> "$GITHUB_OUTPUT"
+          echo "new=$NEW" >> "$GITHUB_OUTPUT"
+          if [ "$OLD" = "$NEW" ]; then
+            echo "changed=0" >> "$GITHUB_OUTPUT"
+            echo "deko уже на вершине: ${NEW:0:7}"
+          else
+            git -C "$SUB" checkout -q "$NEW"
+            git -C "$SUB" submodule update --init --recursive
+            echo "changed=1" >> "$GITHUB_OUTPUT"
+            git -C "$SUB" log --oneline --no-merges "$OLD..$NEW" | head -20
+          fi
+
+      - name: Check build
+        id: build
+        if: steps.bump.outputs.changed == '1' || inputs.force-build
+        shell: bash
+        env:
+          BUILD: ${{ inputs.build }}
+        run: |
+          export DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
+          printf '%s\n' "$BUILD" > "$RUNNER_TEMP/deko-build.sh"
+          bash -eo pipefail "$RUNNER_TEMP/deko-build.sh"
+
+      - name: Commit to deko-sync branch
+        id: push
+        if: steps.bump.outputs.changed == '1'
+        shell: bash
+        env:
+          OLD: ${{ steps.bump.outputs.old }}
+          NEW: ${{ steps.bump.outputs.new }}
+        run: |
+          set -euo pipefail
+          git config user.name "Dimasick-git"
+          git config user.email "Dimasick-git@users.noreply.github.com"
+          WHAT=$(git -C "$SUB" log --format=%s --no-merges "$OLD..$NEW" | head -3 | cut -c1-60 | paste -sd ';' -)
+          git add "$SUB"
+          git commit -q -m "build: libryazhahand ${NEW:0:7} (${WHAT})"
+          git push --force origin "HEAD:refs/heads/deko-sync"
+
+  report:
+    needs: bump
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Issues
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RESULT: ${{ needs.bump.result }}
+          CHANGED: ${{ needs.bump.outputs.changed }}
+          NEW: ${{ needs.bump.outputs.new }}
+          BUILD: ${{ needs.bump.outputs.build }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          READY="deko-sync: libryazhahand собрана, ждёт проверки"
+          BROKEN="deko-sync: сломана сборка"
+          SHORT="${NEW:0:7}"
+          BASE=$(gh api "repos/$REPO" --jq .default_branch)  # у schedule в событии нет repository
+          find_issue() {  # $1 — начало заголовка; печатает "номер<TAB>заголовок" открытой issue
+            gh issue list -R "$REPO" --state open --limit 200 --json number,title \
+              --jq ".[] | select(.title | startswith(\"$1\")) | \"\(.number)\t\(.title)\"" | head -1
+          }
+          if [ "$BUILD" = "failure" ]; then
+            hit=$(find_issue "$BROKEN")
+            body="Подтяжка libryazhahand-deko до $SHORT не собралась, в ветку deko-sync ничего не ушло. Прогон: $RUN"
+            if [ -z "$hit" ]; then
+              gh issue create -R "$REPO" --title "$BROKEN ($SHORT)" --body "$body"
+            elif [[ "$hit" != *"$SHORT"* ]]; then
+              gh issue comment "${hit%%$'\t'*}" -R "$REPO" --body "$body"
+            fi
+            exit 0
+          fi
+          if [ "$RESULT" != "success" ]; then
+            echo "::error::подтяжка упала не на сборке (fetch или push) — смотри $RUN"
+            exit 1
+          fi
+          hit=$(find_issue "$BROKEN")
+          if [ -n "$hit" ]; then gh issue close "${hit%%$'\t'*}" -R "$REPO" -c "Сборка снова проходит: $RUN"; fi
+          hit=$(find_issue "$READY")
+          if [ "$CHANGED" = "1" ]; then
+            body=$(printf '%s\n\n%s\n%s\n\n%s' \
+              "Ветка **deko-sync**: libryazhahand-deko $SHORT, проверочная сборка зелёная ($RUN)." \
+              "Что изменилось: https://github.com/$REPO/compare/$BASE...deko-sync" \
+              "Новое в deko: https://github.com/Dimasick-git/libryazhahand-deko/commits/main" \
+              "Влить после прогона круга на консоли (пушер): git push origin deko-sync:$BASE")
+            if [ -z "$hit" ]; then
+              gh issue create -R "$REPO" --title "$READY ($SHORT)" --body "$body"
+            else
+              gh issue edit "${hit%%$'\t'*}" -R "$REPO" --title "$READY ($SHORT)" --body "$body"
+            fi
+          elif [ -n "$hit" ]; then
+            gh issue close "${hit%%$'\t'*}" -R "$REPO" -c "В $BASE уже вершина deko ($SHORT) — подтяжка влита."
+          fi
