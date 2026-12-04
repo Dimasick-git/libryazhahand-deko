@@ -41,6 +41,8 @@ namespace {
 
 constexpr char LogPath[] = "sdmc:/config/ryazhahand/glass.log";
 constexpr char OffPath[] = "sdmc:/config/ryazhahand/glass_off.flag";
+// Проверка A/B на консоли: стекло HUD монитора не идёт за кадрами игры — темп захвата как у панелей (5 раз в секунду).
+constexpr char FollowOffPath[] = "sdmc:/config/ryazhahand/glass_follow_off.flag";
 constexpr u32 TransferMemoryBytes = 0x300000;       // с 512 КБ канал видеочипа не создаётся (0x235C)
 constexpr u32 CommandBytes = 0x10000;
 // Проба до перехвата окна: ответ видеочипа приходит за доли миллисекунды, секунда — с большим запасом.
@@ -82,6 +84,7 @@ constexpr u64 HoldBackdropNs = 150'000'000;
 constexpr u32 UniformBytes = DK_UNIFORM_BUF_ALIGNMENT;
 constexpr u32 PresentUniformBytes = 0x600;   // композит: стекло и вода в фоне (shaders/present.frag, Params)
 constexpr u32 CaptureCommandBytes = 0x4000;         // список захвата фона — одна отрисовка, пишется при смене буфера
+constexpr u32 RegionCommandBytes = 0x2000;          // списки композита в области стекла — по одному на образ свопчейна
 
 u64 g_t0 = 0;
 u64 g_prepareMs = 0;
@@ -144,16 +147,26 @@ bool g_regionSet = false;
 constexpr s32 RegionPad = 8;      // запас вокруг области в пикселях кадра (композит берёт соседей линейно)
 constexpr s32 RegionAlign = 16;   // область выравнивается наружу: HUD не дрожит — список захвата не переписывается
 constexpr s32 LevelMargin = 6;    // запас на каждой ступени размытия: проходы читают соседей на ширину размытия
+// Композит в области: запас вокруг рамки HUD шире, чем у захвата, — под свечение текста и сглаженные края рамки.
+constexpr s32 CompositePad = 24;
 // Захват фона — не чаще, чем видно глазу. Без игры (меню HOME) — до ~30 раз в секунду. В игре каждый захват — работа
 // видеочипа, который оверлей делит с игрой: 10 раз в секунду, пока оверлеем пользуются, 5 — без ввода дольше 2 с и в
-// режимах монитора (HUD); между захватами — прошлое размытие (04.12: «при открытом Ryazha-clk FPS падает на 50 %»).
+// режимах монитора без своей рамки (полный режим, панели); между захватами — прошлое размытие (04.12: «при открытом
+// Ryazha-clk FPS падает на 50 %»). HUD монитора (своя рамка, композит только в ней) идёт за кадрами игры: захват на
+// каждом новом кадре сцены, между кадрами интерфейса — кадры стекла (ryzGlassFollowFrame). 04.12, Марико: «в статмонах
+// размытие выдаёт фпс 10, а не сколько кадров в игре» — под HUD размытый кадр менялся 3-4 раза в секунду.
 constexpr u64 CaptureMinIntervalNs = 33'000'000;
 constexpr u64 GameCaptureIntervalNs = 100'000'000;
 constexpr u64 GameIdleCaptureIntervalNs = 200'000'000;
 std::atomic<bool> g_inGame{false};   // темп от главного цикла Tesla (ryzGlassSetPace)
 std::atomic<bool> g_active{true};
+std::atomic<bool> g_follow{false};   // режим монитора (ryzGlassSetFollow); за игрой — только кадры с рамкой HUD
+bool g_followOff = false;            // glass_follow_off.flag при запуске
+// Кадр рисовал только в области стекла (ryzGlassSetOutsideClear): за ней интерфейс прозрачен. Сбрасывает ryzGpuBegin.
+bool g_outsideClear = false;
 
-u64 captureIntervalNs() {
+u64 captureIntervalNs(bool followGame) {
+    if (followGame) return 0;   // каждый новый кадр сцены; тот же кадр не захватывается и так
     if (!g_inGame.load(std::memory_order_relaxed)) return CaptureMinIntervalNs;
     return g_active.load(std::memory_order_relaxed) ? GameCaptureIntervalNs : GameIdleCaptureIntervalNs;
 }
@@ -233,6 +246,27 @@ struct State {
     unsigned presentTimed = 0, captureTimed = 0, captures = 0;
     u64 firstFrameTick = 0;
     void* census = nullptr;
+    // Композит только в области стекла (HUD монитора): за ней интерфейс прозрачен, и в образе свопчейна там уже пусто —
+    // видеочип не перекрашивает весь кадр 1280x720 ради панели в его углу. Списки — свои, под область; образ свопчейна
+    // пуст вне slotRegion, если прошлый композит в него был по всему кадру при той же области (slotClean).
+    dk::MemBlock regionCmdMem;
+    dk::CmdBuf regionCmd;
+    DkCmdList regionLists[SwapImages] = {};
+    bool regionListsValid = false;
+    s32 regionListsFor[4] = {};
+    bool slotClean[SwapImages] = {};
+    s32 slotRegion[SwapImages][4] = {};
+    bool lastRegion = false;            // прошлый композит — только в области (замер)
+    u64 regionSumNs = 0;
+    unsigned regionTimed = 0;
+    // Последний кадр интерфейса: рисовал только в области (композит в ней) и где она; нарисован под стекло (фон темы
+    // полупрозрачный). По ним — кадры стекла между кадрами интерфейса.
+    bool uiRegionOn = false;
+    s32 uiRegion[4] = {};
+    bool uiGlass = false;
+    // Кадры стекла (ryzGlassFollowFrame): новый кадр игры — его захват и композит прежнего интерфейса. followBusy —
+    // развёртки, где видеочип ещё не закончил прошлый кадр (журнал).
+    unsigned followFrames = 0, followBusy = 0;
 } g;
 
 // Подготовка видеочипа — в фоне, оверлей в это время работает через libnx. Окно фон не трогает — его отдаёт
@@ -251,7 +285,10 @@ void destroy() {
     g.haveFrame = g.cachedBlur = g.captureThisFrame = false;
     for (auto& l : g.lists) l = 0;
     g.captureList = 0;
+    for (auto& l : g.regionLists) l = 0;
+    g.regionListsValid = false;
     if (g.swapchain) g.swapchain.destroy();
+    if (g.regionCmd) g.regionCmd.destroy();
     if (g.captureCmd) g.captureCmd.destroy();
     if (g.cmd) g.cmd.destroy();
     if (g.queue) g.queue.destroy();   // ожидание внутри ограничено (libglass/deko3d: Queue::~Queue)
@@ -267,6 +304,7 @@ void destroy() {
         g.census = nullptr;
     }
     if (g.cmdMem) g.cmdMem.destroy();
+    if (g.regionCmdMem) g.regionCmdMem.destroy();
     if (g.reportMem) g.reportMem.destroy();
     if (g.captureMem) g.captureMem.destroy();
     if (g.descMem) g.descMem.destroy();
@@ -291,6 +329,31 @@ bool probe(const char* what, DkCmdList list) {
     const bool error = g.queue.isInErrorState();
     if (r != DkResult_Success || error) log("probe %s: %s", what, error ? "queue in error state" : "no answer");
     return r == DkResult_Success && !error;
+}
+
+// Список композита в образ свопчейна slot: свежий интерфейс и фон -> полноэкранный треугольник; видеочип красит только
+// пиксели в прямоугольнике (x, y, w, h). Есть ли фон — в параметрах, их процессор пишет перед кадром.
+DkCmdList recordComposite(dk::CmdBuf& cmd, unsigned slot, u32 width, u32 height, u32 x, u32 y, u32 w, u32 h) {
+    const DkGpuAddr descAddr = g.descMem.getGpuAddr();
+    const dk::ImageView target{g.swapImages[slot]};
+    // Процессор писал в буфер интерфейса, видеочип — в фон: дождаться захвата и сбросить кэш текстур.
+    cmd.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    cmd.reportCounter(DkCounter_TimestampPipelineTop, g.reportMem.getGpuAddr() + ReportPresentBase + slot * 32);
+    cmd.bindRenderTargets(&target);
+    cmd.setViewports(0, { { 0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f } });
+    cmd.setScissors(0, { { x, y, w, h } });
+    cmd.bindShaders(DkStageFlag_GraphicsMask, { &g.vert, &g.frag });
+    cmd.bindImageDescriptorSet(descAddr, 1 + BlurLevels);
+    cmd.bindSamplerDescriptorSet(descAddr + 0x100, 2);
+    cmd.bindTextures(DkStage_Fragment, 0, { dkMakeTextureHandle(0, 0), dkMakeTextureHandle(1, 1) });
+    cmd.bindUniformBuffer(DkStage_Fragment, 0, g.paramMem.getGpuAddr(), PresentUniformBytes);
+    cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(DkFace_None));
+    cmd.bindColorState(dk::ColorState{});
+    cmd.bindColorWriteState(dk::ColorWriteState{});
+    cmd.bindDepthStencilState(dk::DepthStencilState{}.setDepthTestEnable(false));
+    cmd.draw(DkPrimitive_Triangles, 3, 1, 0, 0);
+    cmd.reportCounter(DkCounter_Timestamp, g.reportMem.getGpuAddr() + ReportPresentBase + slot * 32 + 16);
+    return cmd.finishList();
 }
 
 bool prepare(u32 width, u32 height) {
@@ -436,35 +499,18 @@ bool prepare(u32 width, u32 height) {
         .setWrapMode(DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge));
     std::memcpy(desc, imageDesc, sizeof(imageDesc));
     std::memcpy(desc + 0x100, samplerDesc, sizeof(samplerDesc));
-    const DkGpuAddr descAddr = g.descMem.getGpuAddr();
 
-    // По списку композита на образ свопчейна, записаны один раз: свежий интерфейс и фон -> полноэкранный треугольник.
-    // Есть ли фон — в параметрах, их процессор пишет перед кадром. Сам фон рисует список захвата (recordCapture).
+    // По списку композита на образ свопчейна, записаны один раз — по всему кадру. Сам фон рисует список захвата
+    // (recordCapture). Списки композита в области стекла — в своём блоке, пишутся при смене области (recordRegionLists).
     g.cmd = dk::CmdBufMaker{g.device}.create();
     g.captureCmd = dk::CmdBufMaker{g.device}.create();
-    if (!g.cmd || !g.captureCmd) return false;
+    g.regionCmd = dk::CmdBufMaker{g.device}.create();
+    g.regionCmdMem = dk::MemBlockMaker{g.device, RegionCommandBytes}
+        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+        .create();
+    if (!g.cmd || !g.captureCmd || !g.regionCmd || !g.regionCmdMem) return false;
     g.cmd.addMemory(g.cmdMem, 0, CommandBytes);
-    for (unsigned i = 0; i < SwapImages; ++i) {
-        const dk::ImageView target{g.swapImages[i]};
-        // Процессор писал в буфер интерфейса, видеочип — в фон: дождаться захвата и сбросить кэш текстур.
-        g.cmd.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
-        g.cmd.reportCounter(DkCounter_TimestampPipelineTop, g.reportMem.getGpuAddr() + ReportPresentBase + i * 32);
-        g.cmd.bindRenderTargets(&target);
-        g.cmd.setViewports(0, { { 0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f } });
-        g.cmd.setScissors(0, { { 0, 0, width, height } });
-        g.cmd.bindShaders(DkStageFlag_GraphicsMask, { &g.vert, &g.frag });
-        g.cmd.bindImageDescriptorSet(descAddr, 1 + BlurLevels);
-        g.cmd.bindSamplerDescriptorSet(descAddr + 0x100, 2);
-        g.cmd.bindTextures(DkStage_Fragment, 0, { dkMakeTextureHandle(0, 0), dkMakeTextureHandle(1, 1) });
-        g.cmd.bindUniformBuffer(DkStage_Fragment, 0, g.paramMem.getGpuAddr(), PresentUniformBytes);
-        g.cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(DkFace_None));
-        g.cmd.bindColorState(dk::ColorState{});
-        g.cmd.bindColorWriteState(dk::ColorWriteState{});
-        g.cmd.bindDepthStencilState(dk::DepthStencilState{}.setDepthTestEnable(false));
-        g.cmd.draw(DkPrimitive_Triangles, 3, 1, 0, 0);
-        g.cmd.reportCounter(DkCounter_Timestamp, g.reportMem.getGpuAddr() + ReportPresentBase + i * 32 + 16);
-        g.lists[i] = g.cmd.finishList();
-    }
+    for (unsigned i = 0; i < SwapImages; ++i) g.lists[i] = recordComposite(g.cmd, i, width, height, 0, 0, width, height);
     // Страница под метку поиска буфера дисплея (DirectCapture создаёт на ней свой nvmap, чтобы узнать свежий номер).
     g.census = heap::alloc(0x1000, 0x1000);
     if (!g.census) return false;
@@ -568,6 +614,10 @@ void readGpuTimes() {
             g.presentSumNs += ns;
             if (ns > g.presentMaxNs) g.presentMaxNs = ns;
             ++g.presentTimed;
+            if (g.lastRegion) {
+                g.regionSumNs += ns;
+                ++g.regionTimed;
+            }
         }
     }
     if (g.lastCaptured) {
@@ -580,16 +630,17 @@ void readGpuTimes() {
     }
 }
 
-// Замер для журнала: время видеочипа на кадр (композит; захват с размытием — на каждый захват), кадров и захватов в
-// секунду с первого кадра.
+// Замер для журнала: время видеочипа на кадр (композит, отдельно — только в области HUD; захват с размытием — на каждый
+// захват), кадров (из них кадров стекла за игрой) и захватов в секунду с первого кадра.
 void logGpuTimes(const char* when) {
     const u64 ms = g.firstFrameTick ? armTicksToNs(armGetSystemTick() - g.firstFrameTick) / 1'000'000ULL : 0;
     const u64 span = ms ? ms : 1;
-    log("glass: GPU %s: composite avg %u us (max %u), capture and blur avg %u us (max %u) of %u timed; %u frames and "
-        "%u captures in %u ms (%u fps, %u captures a second)",
+    log("glass: GPU %s: composite avg %u us (max %u; in the HUD frame only: avg %u us of %u), capture and blur avg %u us "
+        "(max %u) of %u timed; %u frames (%u following the game) and %u captures in %u ms (%u fps, %u captures a second)",
         when, unsigned(g.presentTimed ? g.presentSumNs / g.presentTimed / 1000 : 0), unsigned(g.presentMaxNs / 1000),
+        unsigned(g.regionTimed ? g.regionSumNs / g.regionTimed / 1000 : 0), g.regionTimed,
         unsigned(g.captureTimed ? g.captureSumNs / g.captureTimed / 1000 : 0), unsigned(g.captureMaxNs / 1000),
-        g.captureTimed, g.frames, g.captures, unsigned(ms), unsigned(u64(g.frames) * 1000 / span),
+        g.captureTimed, g.frames, g.followFrames, g.captures, unsigned(ms), unsigned(u64(g.frames) * 1000 / span),
         unsigned(u64(g.captures) * 1000 / span));
 }
 
@@ -653,6 +704,131 @@ ryz::glass::Affine captureMap(const backdrop::Frame& f) {
     return ryz::glass::compose(ryz::glass::displayToBuffer(f.scene), ryz::glass::compose(toDisplay, toLayer));
 }
 
+// Списки композита под область последнего кадра интерфейса (g.uiRegion), по одному на образ свопчейна. Видеочип прошлый
+// композит закончил (его дождался ryzGpuBegin или кадр стекла) — прежние списки можно переписать.
+void recordRegionLists() {
+    g.regionCmd.clear();
+    g.regionCmd.addMemory(g.regionCmdMem, 0, RegionCommandBytes);
+    const s32* r = g.uiRegion;
+    for (unsigned i = 0; i < SwapImages; ++i)
+        g.regionLists[i] = recordComposite(g.regionCmd, i, g_job.width, g_job.height, u32(r[0]), u32(r[1]),
+                                           u32(r[2] - r[0]), u32(r[3] - r[1]));
+    std::memcpy(g.regionListsFor, r, sizeof(g.regionListsFor));
+    g.regionListsValid = true;
+}
+
+// Список композита в образ slot. Только область — если интерфейс за ней прозрачен, а в этом образе там уже пусто
+// (прошлый композит в него шёл по всему кадру при той же области). Иначе весь кадр: он и вычищает образ вне области.
+DkCmdList compositeList(int slot) {
+    g.lastRegion = false;
+    if (!g.uiRegionOn) {
+        g.slotClean[slot] = false;
+        return g.lists[slot];
+    }
+    if (g.slotClean[slot] && std::memcmp(g.slotRegion[slot], g.uiRegion, sizeof(g.uiRegion)) == 0) {
+        if (!g.regionListsValid || std::memcmp(g.regionListsFor, g.uiRegion, sizeof(g.uiRegion)) != 0) recordRegionLists();
+        g.lastRegion = true;
+        return g.regionLists[slot];
+    }
+    g.slotClean[slot] = true;
+    std::memcpy(g.slotRegion[slot], g.uiRegion, sizeof(g.uiRegion));
+    return g.lists[slot];
+}
+
+// Параметры захвата под кадр сцены f (блок некэшируемый; видеочип прошлый захват закончил).
+void writeCaptureParams(const backdrop::Frame& f) {
+    const ryz::glass::Affine m = captureMap(f);
+    s32 minX, minY, maxX, maxY;
+    ryz::glass::windowRegion(f.scene, minX, minY, maxX, maxY);
+    const CaptureParams cp{
+        { m.m[0], m.m[1], m.m[2], 0.0f },
+        { m.m[3], m.m[4], m.m[5], 0.0f },
+        { minX, minY, maxX, maxY },
+        { f.offset, f.allocationBytes - f.offset, f.scene.pitch, f.scene.blockHeight },
+        { f.scene.format, 0, 0, 0 },
+    };
+    std::memcpy(g.captureParamMem.getCpuAddr(), &cp, sizeof(cp));
+}
+
+// Захват кадра g.frame — на видеочип сразу, до acquireImage (см. ryzGpuEnd); его размытие — фон кадров до следующего.
+void submitCapture() {
+    g.queue.submitCommands(g.captureList);
+    g.queue.flush();
+    g.cachedBlur = true;
+    g.capturedValid = true;
+    g.capturedId = g.frame.id;
+    g.capturedAddress = g.frame.scene.address;
+    g.capturedStrength = g.recordedStrength;
+    std::memcpy(g.capturedRegion, g.recordedRegion, sizeof(g.capturedRegion));
+    g.lastCaptureTick = armGetSystemTick();
+    g.lastCaptured = true;
+    ++g.captures;
+}
+
+// Кадр выведен (кадр интерфейса или кадр стекла): счёт и журнал на 600-м и 3600-м.
+void countFrame() {
+    ++g.frames;
+    if (g.frames == 600 || g.frames == 3600) {
+        log("glass: %u frames: live backdrop %u, last blur kept %u, following the game %u (GPU still busy %u), waited for "
+            "the frame start %u (max %u us); not live: no frame %u, address re-read %u, import %u, frame end %u; unchanged "
+            "scene, capture skipped %u, throttled %u",
+            g.frames, g.liveFrames, g.keptFrames, g.followFrames, g.followBusy, g.scanWaits, g.scanWaitMaxUs,
+            g.missNoFrame, g.missRefresh, g.missSource, g.missEnd, g.unchangedFrames, g.throttledFrames);
+        logGpuTimes(g.frames == 600 ? "600 frames" : "3600 frames");
+    }
+}
+
+// Кадр стекла между кадрами интерфейса (HUD монитора): у игры новый кадр — его захват и композит прежнего интерфейса,
+// вывод. Буфер интерфейса с прошлого кадра не менялся: Tesla рисует в него только между ryzGpuBegin и ryzGpuEnd.
+// Видеочип ещё на прошлом кадре — эта развёртка без кадра стекла (ждать нельзя: впереди кадр интерфейса).
+bool followFrame() {
+    if (!g_follow.load(std::memory_order_relaxed) || !g.uiRegionOn || !g.uiGlass || !g.cachedBlur || g.lost ||
+        !g.swapchain || !g.captureList || !g_enabled.load(std::memory_order_relaxed) ||
+        g.recordedStrength != g_strength.load(std::memory_order_relaxed))
+        return false;
+    backdrop::frameShown();
+    if (g.inFlight) {
+        if (g.done.wait(0) != DkResult_Success) {
+            ++g.followBusy;
+            return false;
+        }
+        g.inFlight = false;
+        if (g.queue.isInErrorState()) {
+            lose("GPU queue error");
+            return false;
+        }
+        g.stalls = 0;
+        readGpuTimes();
+    }
+    // Кадр игры тот же, что под прошлым захватом, — кадр стекла не нужен.
+    backdrop::Frame f;
+    if (!backdrop::latest(f) || !backdrop::refresh(f)) return false;
+    if (g.capturedValid && f.id == g.capturedId && f.scene.address == g.capturedAddress) return false;
+    const unsigned waitedUs = backdrop::waitScanSafe(f);
+    if (waitedUs) {
+        ++g.scanWaits;
+        if (waitedUs > g.scanWaitMaxUs) g.scanWaitMaxUs = waitedUs;
+    }
+    if (!backdrop::refresh(f) || !ensureSource(f)) return false;
+    g.frame = f;
+    writeCaptureParams(f);
+    submitCapture();
+    const int slot = g.queue.acquireImage(g.swapchain);
+    if (slot < 0 || slot >= int(SwapImages)) {
+        lose("bad swapchain slot");
+        return false;
+    }
+    g.queue.submitCommands(compositeList(slot));
+    g.lastSlot = slot;
+    g.queue.signalFence(g.done, true);
+    g.queue.presentImage(g.swapchain, slot);
+    g.inFlight = true;
+    ++g.followFrames;
+    ++g.liveFrames;
+    countFrame();
+    return true;
+}
+
 }  // namespace
 
 /* Журнал молчит с выхода оверлея: фоновые потоки стекла (поиск буфера дисплея, подготовка) пишут в него и тогда, когда
@@ -696,6 +872,11 @@ void configure() {
     if (FILE* f = std::fopen(OffPath, "r")) {
         std::fclose(f);
         return;
+    }
+    if (FILE* f = std::fopen(FollowOffPath, "r")) {
+        std::fclose(f);
+        g_followOff = true;
+        log("glass: glass_follow_off.flag: the HUD glass does not follow the game frames");
     }
     // «Размытие GPU» выключено в настройках темы меню — оверлей как без стекла: кадры через libnx.
     // Сила — glass_strength (0..8); без него — glass_blur: false — это 0, иначе 5.
@@ -835,6 +1016,30 @@ extern "C" void ryzGlassSetPace(bool inGame, bool active) {
     g_active.store(active, std::memory_order_relaxed);
 }
 
+// Режим монитора (главный цикл Tesla, каждый кадр): HUD со своей рамкой идёт за кадрами игры — захват каждого нового
+// кадра сцены, между кадрами интерфейса — кадры стекла (ryzGlassFollowFrame из ограничителя кадров Renderer::startFrame).
+extern "C" void ryzGlassSetFollow(bool on) {
+    if (g_followOff) on = false;
+    if (g_follow.exchange(on, std::memory_order_relaxed) == on) return;
+    static unsigned logged = 0;
+    if (logged++ < 4) log(on ? "glass: monitor mode: the HUD glass follows the game frames" : "glass: monitor mode off");
+}
+
+// Ограничителю кадров монитора: ждать кадр интерфейса по развёрткам и отдавать кадры стекла — окно на видеочипе,
+// стекло включено, последний кадр интерфейса нарисован только в рамке HUD.
+extern "C" bool ryzGlassFollowing(void) {
+    return g_follow.load(std::memory_order_relaxed) && g_job.attached && !g.lost && g.uiRegionOn &&
+           g_enabled.load(std::memory_order_relaxed);
+}
+
+// Из ограничителя кадров, сразу после развёртки: у игры новый кадр — кадр стекла (захват и композит прежнего
+// интерфейса). false — кадра не было.
+extern "C" bool ryzGlassFollowFrame(void) { return followFrame(); }
+
+// Кадр рисовал только в области стекла (ryzGlassSetRegion): за ней интерфейс прозрачен — композит только в ней. Зовёт
+// рамка между ryzGpuBegin и ryzGpuEnd; не позвала — композит по всему кадру.
+extern "C" void ryzGlassSetOutsideClear(bool clear) { g_outsideClear = clear; }
+
 extern "C" void ryzGlassSetRegion(s32 x, s32 y, s32 w, s32 h) {
     if (w <= 0 || h <= 0) {
         g_regionSet = false;
@@ -923,6 +1128,7 @@ extern "C" bool ryzGpuAttach(NWindow* window, void** buffer, u32* bufferSize) {
 extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
     g_waterSet = false;
     g_regionSet = false;
+    g_outsideClear = false;
     if (g.lost) return nullptr;
     // Видеочип ещё переносит прошлый кадр из этого же буфера — подождать его.
     if (g.inFlight) {
@@ -975,6 +1181,7 @@ extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
     g.haveFrame = g.blurOn && (g.captureThisFrame || g.cachedBlur);
     // Стекло решается до отрисовки: Tesla рисует фон темы с этой альфой, шейдер кладёт его на размытый кадр игры.
     *backgroundAlpha = g.haveFrame ? GlassBackgroundAlpha : 0xFF;
+    g.uiGlass = g.haveFrame;
     return g.uiMem.getCpuAddr();
 }
 
@@ -999,6 +1206,21 @@ extern "C" void ryzGpuEnd(void) {
             want[0] = x0; want[1] = y0; want[2] = x1; want[3] = y1;
         }
     }
+    // Композит этого кадра: рамка нарисовала только в области стекла (за ней интерфейс прозрачен) — композит только в
+    // ней, с запасом под свечение текста и сглаживание; иначе весь кадр. Такой HUD в режиме монитора идёт за кадрами игры.
+    g.uiRegionOn = false;
+    if (g_regionSet && g_outsideClear) {
+        const s32 W = s32(g_job.width), H = s32(g_job.height);
+        const s32 x0 = std::clamp<s32>((g_region[0] - CompositePad) / RegionAlign * RegionAlign, 0, W);
+        const s32 y0 = std::clamp<s32>((g_region[1] - CompositePad) / RegionAlign * RegionAlign, 0, H);
+        const s32 x1 = std::clamp<s32>((g_region[2] + CompositePad + RegionAlign - 1) / RegionAlign * RegionAlign, 0, W);
+        const s32 y1 = std::clamp<s32>((g_region[3] + CompositePad + RegionAlign - 1) / RegionAlign * RegionAlign, 0, H);
+        if (x1 > x0 && y1 > y0) {
+            g.uiRegion[0] = x0; g.uiRegion[1] = y0; g.uiRegion[2] = x1; g.uiRegion[3] = y1;
+            g.uiRegionOn = true;
+        }
+    }
+    const bool followGame = g_follow.load(std::memory_order_relaxed) && g.uiRegionOn;
     // Тот же кадр сцены — тот же буфер и адрес, та же сила и область — размытие прошлого захвата и есть этот фон: ни
     // ожидания границы кадра дисплея, ни захвата. Адрес здесь читается без ожидания: устаревший лишь пропустит захват.
     bool unchanged = false;
@@ -1008,11 +1230,11 @@ extern "C" void ryzGpuEnd(void) {
         backdrop::Frame probe = g.frame;
         unchanged = backdrop::refresh(probe) && probe.id == g.capturedId && probe.scene.address == g.capturedAddress;
     }
-    // Прошлый захват свежее темпа захвата (captureIntervalNs: без игры 33 мс, в игре 100 и 200 мс), область и сила те же —
-    // этот кадр с прошлым размытием.
+    // Прошлый захват свежее темпа захвата (captureIntervalNs: без игры 33 мс, в игре 100 и 200 мс; HUD монитора — без
+    // темпа), область и сила те же — этот кадр с прошлым размытием.
     bool throttled = false;
     if (!unchanged && g.captureThisFrame && g.capturedValid && g.cachedBlur && g.lastCaptureTick &&
-        armTicksToNs(armGetSystemTick() - g.lastCaptureTick) < captureIntervalNs() &&
+        armTicksToNs(armGetSystemTick() - g.lastCaptureTick) < captureIntervalNs(followGame) &&
         g.capturedStrength == g_strength.load(std::memory_order_relaxed) &&
         std::memcmp(want, g.capturedRegion, sizeof(want)) == 0) {
         throttled = true;
@@ -1047,36 +1269,11 @@ extern "C" void ryzGpuEnd(void) {
     params.glass[2] = PanelGlassBrightness;
     if (g_waterSet) std::memcpy(params.water, g_water, sizeof(g_water));
     std::memcpy(g.paramMem.getCpuAddr(), &params, sizeof(params));
-    if (g.captureThisFrame && !unchanged) {
-        const backdrop::Frame& f = g.frame;
-        const ryz::glass::Affine m = captureMap(f);
-        s32 minX, minY, maxX, maxY;
-        ryz::glass::windowRegion(f.scene, minX, minY, maxX, maxY);
-        const CaptureParams cp{
-            { m.m[0], m.m[1], m.m[2], 0.0f },
-            { m.m[3], m.m[4], m.m[5], 0.0f },
-            { minX, minY, maxX, maxY },
-            { f.offset, f.allocationBytes - f.offset, f.scene.pitch, f.scene.blockHeight },
-            { f.scene.format, 0, 0, 0 },
-        };
-        std::memcpy(g.captureParamMem.getCpuAddr(), &cp, sizeof(cp));
-    }
+    if (g.captureThisFrame && !unchanged) writeCaptureParams(g.frame);
     // Захват уходит на видеочип сразу, до acquireImage: за ним в очереди встаёт ожидание освобождения образа свопчейна
     // (а то и сам вызов ждёт) — это следующая граница кадра, и захват читал бы буфер сцены, который на ней уже отдали
     // обратно (на OLED стекло от этого мерцало). Композит интерфейса — после, поверх готового фона.
-    if (g.captureThisFrame && !unchanged && g.captureList) {
-        g.queue.submitCommands(g.captureList);
-        g.queue.flush();
-        g.cachedBlur = true;
-        g.capturedValid = true;
-        g.capturedId = g.frame.id;
-        g.capturedAddress = g.frame.scene.address;
-        g.capturedStrength = g.recordedStrength;
-        std::memcpy(g.capturedRegion, g.recordedRegion, sizeof(g.capturedRegion));
-        g.lastCaptureTick = armGetSystemTick();
-        g.lastCaptured = true;
-        ++g.captures;
-    }
+    if (g.captureThisFrame && !unchanged && g.captureList) submitCapture();
     if (throttled) ++g.throttledFrames;
     else if (unchanged) ++g.unchangedFrames;
     const int slot = g.queue.acquireImage(g.swapchain);
@@ -1084,7 +1281,7 @@ extern "C" void ryzGpuEnd(void) {
         lose("bad swapchain slot");
         return;
     }
-    g.queue.submitCommands(g.lists[slot]);
+    g.queue.submitCommands(compositeList(slot));
     g.lastSlot = slot;
     if (!g.firstFrameTick) g.firstFrameTick = armGetSystemTick();
     // Метка конца переноса — до вывода: presentImage отправляет видеочипу всё накопленное, и её тоже. Поставленная
@@ -1092,16 +1289,9 @@ extern "C" void ryzGpuEnd(void) {
     g.queue.signalFence(g.done, true);
     g.queue.presentImage(g.swapchain, slot);
     g.inFlight = true;
-    ++g.frames;
     if (g.captureThisFrame) ++g.liveFrames;
     else if (g.cachedBlur) ++g.keptFrames;
-    if (g.frames == 600 || g.frames == 3600) {
-        log("glass: %u frames: live backdrop %u, last blur kept %u, waited for the frame start %u (max %u us); not live: "
-            "no frame %u, address re-read %u, import %u, frame end %u; unchanged scene, capture skipped %u, throttled %u",
-            g.frames, g.liveFrames, g.keptFrames, g.scanWaits, g.scanWaitMaxUs, g.missNoFrame, g.missRefresh,
-            g.missSource, g.missEnd, g.unchangedFrames, g.throttledFrames);
-        logGpuTimes(g.frames == 600 ? "600 frames" : "3600 frames");
-    }
+    countFrame();
 }
 
 // Журнал окон, первый кадр после показа: сколько ждали видеочип и буфер дисплея; отдаётся один раз.
@@ -1122,11 +1312,11 @@ extern "C" void ryzGpuExit(void) {
     if (!g_job.started) return;
     join();
     if (g.frames)
-        log("glass: exit after %u frames: live backdrop %u, last blur kept %u, waited for the frame start %u (max %u us); "
-            "not live: no frame %u, address re-read %u, import %u, frame end %u; unchanged scene, capture skipped %u, "
-            "throttled %u",
-            g.frames, g.liveFrames, g.keptFrames, g.scanWaits, g.scanWaitMaxUs, g.missNoFrame, g.missRefresh,
-            g.missSource, g.missEnd, g.unchangedFrames, g.throttledFrames);
+        log("glass: exit after %u frames: live backdrop %u, last blur kept %u, following the game %u (GPU still busy %u), "
+            "waited for the frame start %u (max %u us); not live: no frame %u, address re-read %u, import %u, frame end %u; "
+            "unchanged scene, capture skipped %u, throttled %u",
+            g.frames, g.liveFrames, g.keptFrames, g.followFrames, g.followBusy, g.scanWaits, g.scanWaitMaxUs,
+            g.missNoFrame, g.missRefresh, g.missSource, g.missEnd, g.unchangedFrames, g.throttledFrames);
     if (g.frames) logGpuTimes("at exit");
     destroy();
     if (g_job.attached && ryz::glass::heap::inUse())

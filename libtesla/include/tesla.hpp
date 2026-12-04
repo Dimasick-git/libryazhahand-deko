@@ -493,6 +493,14 @@ extern "C" {
     void ryzGlassSetRegion(s32 x, s32 y, s32 w, s32 h) __attribute__((weak));
     // Темп стекла (главный цикл, каждый кадр): идёт ли игра и пользуются ли оверлеем — от этого частота захвата фона.
     void ryzGlassSetPace(bool inGame, bool active) __attribute__((weak));
+    // Режим монитора (главный цикл, каждый кадр): HUD со своей рамкой идёт за кадрами игры — ryzGlassFollowing: ждать кадр
+    // интерфейса по развёрткам, ryzGlassFollowFrame (сразу после развёртки): у игры новый кадр — захват его и композит
+    // прежнего интерфейса, без перерисовки процессором.
+    void ryzGlassSetFollow(bool on) __attribute__((weak));
+    bool ryzGlassFollowing(void) __attribute__((weak));
+    bool ryzGlassFollowFrame(void) __attribute__((weak));
+    // Кадр рисовал только в области стекла (ryzGlassSetRegion): за ней интерфейс прозрачен — композит только в ней.
+    void ryzGlassSetOutsideClear(bool clear) __attribute__((weak));
     // Слой сдвинули (окно оверлея перетащили за шапку): новый layerRect для поиска своего окна на экране.
     void ryzGpuSetLayerRect(const float layerRect[4]) __attribute__((weak));
 }
@@ -8560,8 +8568,22 @@ namespace tsl {
                         lastFPS = fps;
                     }
 
-                    // Just wait - touch thread will signal if needed
-                    leventWait(&renderingStopEvent, cachedIntervalNs);
+                    if (this->m_gpu && ryzGlassFollowing && ryzGlassFollowFrame && ryzGlassFollowing()) {
+                        // Стекло HUD идёт за кадрами игры (04.12, Марико: «в статмонах размытие выдаёт фпс 10, а не
+                        // сколько кадров в игре» — размытый кадр под HUD менялся 3-4 раза в секунду). Кадр интерфейса ждём
+                        // по развёрткам дисплея: на каждой, где у игры новый кадр, видеочип захватывает его и кладёт на
+                        // него прежний интерфейс. Стекло — с частотой игры, интерфейс — со своей.
+                        const u64 waitStart = armGetSystemTick();
+                        for (;;) {
+                            const u64 spent = armTicksToNs(armGetSystemTick() - waitStart);
+                            if (spent >= cachedIntervalNs || !isRendering || leventTryWait(&renderingStopEvent)) break;
+                            if (R_FAILED(eventWait(&this->m_vsyncEvent, cachedIntervalNs - spent))) break;
+                            ryzGlassFollowFrame();
+                        }
+                    } else {
+                        // Just wait - touch thread will signal if needed
+                        leventWait(&renderingStopEvent, cachedIntervalNs);
+                    }
                 }
             #endif
                 // Closing with the wallpaper colour sliders still in live preview: bake the values
@@ -20355,6 +20377,12 @@ namespace tsl {
                 }
             }
         
+        #if IS_STATUS_MONITOR_DIRECTIVE
+            // Стеклу: кадр рисовал только в рамке HUD (ryzGlassSetRegion) — за ней интерфейс прозрачен, композит только в
+            // ней. Уведомление и поднятое пальцем окно рисуются и вне HUD — тогда композит по всему кадру.
+            if (ryzGlassSetOutsideClear && renderer.onGpu())
+                ryzGlassSetOutsideClear(!(notification && notification->isActive()) && !dock::lifting);
+        #endif
             dock::frameMark(2);
             renderer.endFrame();
             dock::frameDone();
@@ -23870,7 +23898,10 @@ namespace tsl {
                             }
                             bool active = armTicksToNs(now - paceInputTick) < 2'000'000'000ULL;
                         #if IS_STATUS_MONITOR_DIRECTIVE
-                            if (isValidOverlayMode()) active = false;   // ввод режимов монитора — игры, не их
+                            const bool monitorMode = isValidOverlayMode();
+                            if (monitorMode) active = false;   // ввод режимов монитора — игры, не их
+                            // Режим монитора: HUD со своей рамкой идёт за кадрами игры (Renderer::startFrame).
+                            if (ryzGlassSetFollow) ryzGlassSetFollow(monitorMode);
                         #endif
                             if (ryzGlassSetPace) ryzGlassSetPace(paceInGame, active);
                             paceIdleInGame = paceInGame && !active;
