@@ -1,71 +1,80 @@
 # Libryazhahand
 
-**Libryazhahand** is a high-performance Tesla overlay library for Nintendo Switch homebrew. It is a source-compatible fork of [libultrahand](https://github.com/ppkantorski/libultrahand) with a customized runtime configuration namespace (`/config/ryazhahand/`). Key features include PNG wallpaper support via libpng, an optimized audio pipeline with silent buffer priming to eliminate input lag, and enhanced UI primitives.
+**Libryazhahand** is a C++ library for Nintendo Switch Tesla overlays. It is derived from [libultrahand](https://github.com/ppkantorski/libultrahand) and includes the `libryazha` utilities, the bundled `libtesla` UI framework, and optional `libglass` rendering support.
 
 ---
 
 ## Описание
 
-**Libryazhahand** — это специализированная библиотека для создания оверлеев (Tesla) на Nintendo Switch. Она является форком [libultrahand](https://github.com/ppkantorski/libultrahand) и оптимизирована для использования в экосистеме Ryazhenka.
+**Libryazhahand** — библиотека компонентов для оверлеев Tesla на Nintendo Switch. В репозитории находятся утилиты `libryazha`, UI-фреймворк `libtesla` и дополнительная реализация стеклянного фона `libglass`.
 
-### Особенности именования
+### Имена и пути
 
-Для корректной работы с библиотекой важно учитывать следующие стандарты:
-*   **Библиотека:** `Libryazhahand`
-*   **Директория:** `libryazha/`
-*   **Внутренние макросы и символы:** Используют префикс `RYZHAND_*` или `LIBRYZHAND_*` (например, `LIBRYZHAND_TITLES`).
-*   **Пути конфигурации:** `/config/ryazhahand/`
+- Репозиторий: `libryazhahand-deko`
+- Каталог утилит: `libryazha/`
+- API утилит сохраняет пространство имён `ult::`.
+- Каталог настроек и ресурсов на SD-карте: `sdmc:/config/ryazhahand/`.
 
-### Основные возможности
+### Возможности
 
-*   **Пространство имен конфигурации:** Все настройки, темы и звуки считываются из директории `/config/ryazhahand/`, что предотвращает конфликты с оригинальным Ryzhand.
-*   **Поддержка PNG:** В отличие от оригинальных оверлеев, использующих сырые `.rgba` файлы, Libryazhahand поддерживает загрузку PNG-обоев напрямую через `libpng` (`loadPngToRGBA4444`).
-*   **Оптимизированный звук:** Реализован механизм "прогрева" (priming) аудио-движка при инициализации. Это устраняет задержку (lag) при первом воспроизведении звука, отправляя пустой буфер в DMA-engine заранее.
-*   **Улучшенный UI:** Расширенный набор примитивов `libtesla` (List, ListItem, NamedStepTrackBar) и поддержка иконок уведомлений в формате RGBA8888 (32x32).
-*   **Совместимость:** Библиотека сохраняет исходную совместимость с апстримом libryazhahand, что позволяет пересобирать существующие оверлеи с минимальными правками.
+- Утилиты для конфигурации, файлов, переводов, ввода, тактильной обратной связи и системной информации.
+- Работа с обоями и изображениями; PNG-декодирование доступно в конфигурации сборки, использующей `IS_LAUNCHER_DIRECTIVE`.
+- Воспроизведение WAV-звуков через `audout`; аудиосистема отправляет беззвучный буфер при инициализации, чтобы убрать начальную задержку первого воспроизведения.
+- UI-компоненты `libtesla`, включая элементы списков и `NamedStepTrackBar`.
+- Необязательный `libglass`: вывод стеклянного фона через deko3d. Инструкции и ограничения для этого режима приведены в [`libglass/README.md`](libglass/README.md).
 
-### Структура библиотеки
+### Структура
 
-| Директория | Описание |
+| Каталог/файл | Назначение |
 | :--- | :--- |
-| `libryazha/` | Заголовочные файлы утилит C++, интернационализация (i18n) и помощники конфигурации. |
-| `libtesla/` | Форк `libtesla` от WerWolv с дополнительными UI-элементами и исправлениями. |
+| `common/` | Общие исходники, используемые библиотекой. |
+| `libryazha/` | C++-утилиты и связанные публичные заголовки. |
+| `libtesla/` | Включённый UI-фреймворк Tesla с изменениями проекта. |
+| `libglass/` | Необязательные компоненты вывода через deko3d. |
+| `ryazhahand.mk` | Makefile-фрагмент для подключения исходников и заголовков библиотеки к оверлею. |
 
-### Подключение
+### Подключение к оверлею
 
-Для использования библиотеки в качестве субмодуля:
+Добавьте репозиторий как субмодуль в проект оверлея:
 
-```bash
+```sh
 git submodule add https://github.com/Dimasick-git/libryazhahand-deko.git lib/libryazhahand
-git submodule update --init --recursive
 ```
 
-В вашем `Makefile` добавьте путь к библиотеке:
+В `Makefile` оверлея подключите фрагмент сборки:
 
-```makefile
-LIBDIRS += $(CURDIR)/lib/libryazhahand
+```make
+include $(TOPDIR)/lib/libryazhahand/ryazhahand.mk
 ```
 
-### Лицензия
+`ryazhahand.mk` добавляет каталоги исходников и заголовков в `SOURCES` и `INCLUDES`. Собирайте оверлей обычным способом, принятым в его Makefile и окружении devkitPro/devkitA64.
 
-Проект распространяется под лицензией **GPL-2.0**. Подробности в файле `LICENSE`.
-История лицензий апстрима сохранена в `SUB_LICENSE`.
+Чтобы включить `libglass`, задайте флаг **до** строки `include`:
 
-**Авторы:** ppkantorski (upstream libultrahand / Ultrahand), WerWolv (libtesla), Dimasick-git (Libryazhahand fork).
+```make
+USING_GLASS_DIRECTIVE := 1
+include $(TOPDIR)/lib/libryazhahand/ryazhahand.mk
+```
 
-Copyright © 2023–2026 ppkantorski. Modifications © 2023–2026 Dimasick-git.
+Режим стекла имеет дополнительные требования к Tesla/ovlloader и памяти; перед его использованием ознакомьтесь с [`libglass/README.md`](libglass/README.md).
+
+### Лицензия и авторство
+
+Проект распространяется по GNU GPL версии 2; текст лицензии находится в [`LICENSE`](LICENSE). Уведомления и сведения о лицензиях компонентов upstream сохранены в [`SUB_LICENSE`](SUB_LICENSE).
+
+Авторы исходных компонентов: ppkantorski (libultrahand/Ultrahand) и WerWolv (libtesla); изменения этой версии — Dimasick-git.
 
 <!--RYAZHENKA-ECOSYSTEM-->
 
-## 🥛 Экосистема Ryazhenka
+## Экосистема Ryazhenka
 
 [![Ryazhenka CFW](https://img.shields.io/badge/Ryazhenka-CFW-c55a2b?style=for-the-badge&logo=nintendoswitch&logoColor=white)](https://github.com/Dimasick-git/Ryzhenka)
 [![экосистема все проекты](https://img.shields.io/badge/%D1%8D%D0%BA%D0%BE%D1%81%D0%B8%D1%81%D1%82%D0%B5%D0%BC%D0%B0-%D0%B2%D1%81%D0%B5%20%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82%D1%8B-3e6b48?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Dimasick-git/Ryzhenka#-экосистема)
 [![Telegram сообщество](https://img.shields.io/badge/Telegram-%D1%81%D0%BE%D0%BE%D0%B1%D1%89%D0%B5%D1%81%D1%82%D0%B2%D0%BE-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/Ryazhenkacfw)
 
-**libryazhahand-deko** — часть **Ryazhenka CFW**, раздел «🧩 Оверлеи и библиотека».
+**libryazhahand-deko** — часть [Ryazhenka CFW](https://github.com/Dimasick-git/Ryzhenka), в разделе «Оверлеи и библиотека».
 
-- **Используется в:**
+- Используется в:
   - [Ryazha-clk](https://github.com/Dimasick-git/Sys-clk)
   - [Ryzhand Overlay](https://github.com/Dimasick-git/Ryazhahand-Overlay)
   - [Ryazha Status Monitor](https://github.com/Dimasick-git/Ryazha-Status-Monitor)
@@ -75,8 +84,8 @@ Copyright © 2023–2026 ppkantorski. Modifications © 2023–2026 Dimasick-git.
   - [ovlSysmodules](https://github.com/Dimasick-git/ovlSysmodules)
   - [ReverseNX-RT](https://github.com/Dimasick-git/ReverseNX-RT)
   - [RyazhTune](https://github.com/Dimasick-git/RyazhaTune)
-- Карта связей и все проекты — в [хабе Ryzhenka](https://github.com/Dimasick-git/Ryzhenka#-экосистема).
+- Карта связей и остальные проекты — в [хабе Ryzhenka](https://github.com/Dimasick-git/Ryzhenka#-экосистема).
 
-EN: part of the [Ryazhenka CFW](https://github.com/Dimasick-git/Ryzhenka) ecosystem for Nintendo Switch.
+EN: Part of the [Ryazhenka CFW](https://github.com/Dimasick-git/Ryzhenka) ecosystem for Nintendo Switch.
 
 <!--/RYAZHENKA-ECOSYSTEM-->
