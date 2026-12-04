@@ -79,6 +79,10 @@ jobs:
           if [ "$OLD" = "$NEW" ]; then
             echo "changed=0" >> "$GITHUB_OUTPUT"
             echo "deko уже на вершине: ${NEW:0:7}"
+          elif git -C "$SUB" diff --quiet "$OLD" "$NEW" -- . ':(exclude).github' ':(exclude)*.md'; then
+            # Только служебные файлы deko (CI, README) — оверлеям подтягивать нечего, не шумим в 6 репо.
+            echo "changed=0" >> "$GITHUB_OUTPUT"
+            echo "в deko после ${OLD:0:7} менялись только .github и *.md — подтягивать нечего"
           else
             git -C "$SUB" checkout -q "$NEW"
             git -C "$SUB" submodule update --init --recursive
@@ -169,5 +173,5 @@ jobs:
               gh issue edit "${hit%%$'\t'*}" -R "$REPO" --title "$READY ($SHORT)" --body "$body"
             fi
           elif [ -n "$hit" ]; then
-            gh issue close "${hit%%$'\t'*}" -R "$REPO" -c "В $BASE уже вершина deko ($SHORT) — подтяжка влита."
+            gh issue close "${hit%%$'\t'*}" -R "$REPO" -c "Подтягивать нечего: $BASE уже на вершине deko или после него в deko менялись только .github и *.md ($SHORT)."
           fi
