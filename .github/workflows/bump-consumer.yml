@@ -159,7 +159,8 @@ jobs:
             exit 1
           fi
           hit=$(find_issue "$BROKEN")
-          if [ -n "$hit" ]; then gh issue close "${hit%%$'\t'*}" -R "$REPO" -c "Сборка снова проходит: $RUN"; fi
+          # «сломана сборка» закрываем только после настоящей зелёной сборки, не когда её пропустили
+          if [ -n "$hit" ] && [ "$BUILD" = "success" ]; then gh issue close "${hit%%$'\t'*}" -R "$REPO" -c "Сборка снова проходит: $RUN"; fi
           hit=$(find_issue "$READY")
           if [ "$CHANGED" = "1" ]; then
             body=$(printf '%s\n\n%s\n%s\n\n%s' \
