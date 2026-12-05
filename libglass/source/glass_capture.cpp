@@ -6,6 +6,7 @@
 #include "glass_present.hpp"
 
 #include <atomic>
+#include <cstdio>
 
 // libglass/deko3d (dk_memblock.cpp): номер nvmap -> свой дескриптор, без запроса kind (на него служба отвечает BadValue).
 extern "C" Result ryzNvMapLoadRemote(NvMap* m, uint32_t id);
@@ -23,6 +24,12 @@ constexpr uint32_t IovmmHeap = 0x40000000;
 constexpr unsigned IdsPerCall = 32;
 constexpr unsigned NeighborSpan = 16;       // соседние номера: буферы одного свопчейна создаются подряд
 constexpr unsigned CeilingEvery = 240;      // раз в столько промахов — свежий верх поиска
+// Поиск вверх от номера на запуске игры: начать чуть ниже (номер берётся в течение четверти секунды после запуска) и
+// пройти не дальше стольких номеров — дальше только обход сверху.
+constexpr uint32_t UpMargin = 64;
+constexpr uint32_t UpSpan = 16384;
+constexpr unsigned BlindDumpAfter = 120;    // чтений подряд без своего окна или сцены (~1–3 с) — окна дисплея в журнал
+constexpr unsigned WindowDumps = 2;
 
 Mutex g_dcReadMutex;
 
@@ -206,14 +213,23 @@ bool DirectCapture::readFrame(DirectFrame& result) {
             if (noScene) ++c.stats_.noScene;
         }
     } missCount{ *this, sawNoOwnPlane, sawNoScene };
+    char dump[512];
+    dump[0] = '\0';
     for (unsigned controller = 0; controller < 2; ++controller) {
         auto* regs = dc_[controller];
         // Выключенный по часам контроллер не трогать; проверка каждый раз — док и сон меняют выбор.
         if (!regs || !(clocks_[4] & (1u << (controller ? 26 : 27)))) continue;
         // Адреса окон сравнимы с адресами закреплений в VIC, только если у дисплея и VIC одно пространство SMMU.
         uint32_t dcCfg = 0;
-        if (!readSmc(controller ? 0x70019244 : 0x70019240, dcCfg) || (dcCfg & 0x800000ff) != (vicCfg & 0x800000ff))
+        if (!readSmc(controller ? 0x70019244 : 0x70019240, dcCfg)) continue;
+        if ((dcCfg & 0x800000ff) != (vicCfg & 0x800000ff)) {
+            if (!asidLogged_) {   // так стекла с этого вывода не будет (док?) — в журнал один раз
+                asidLogged_ = true;
+                glass::log("glass: DC %u is in another SMMU address space than VIC (0x%x, VIC 0x%x): no glass from it",
+                           controller, dcCfg, vicCfg);
+            }
             continue;
+        }
         DcReadGuard guard;
         if (!(regs[0x032] & 0x60)) continue;
         const uint32_t active = regs[0x409];
@@ -333,6 +349,7 @@ bool DirectCapture::readFrame(DirectFrame& result) {
         // Keep the last GPU blur until a separate overlay plane is visible again.
         if (overlay < 0) {
             sawNoOwnPlane = true;
+            noteBlind("no own window", controller, sw, sh, windows, dump, sizeof(dump));
             continue;
         }
         // Сцена — самая задняя из остальных (больше depth — дальше от зрителя), при равенстве — больше площадь.
@@ -348,7 +365,10 @@ bool DirectCapture::readFrame(DirectFrame& result) {
             }
             haveScene = true;
         }
-        if (!haveScene) sawNoScene = true;
+        if (!haveScene) {
+            sawNoScene = true;
+            noteBlind("no scene window", controller, sw, sh, windows, dump, sizeof(dump));
+        }
         if (haveScene && ownLogs_ < OwnLogs &&
             (loggedOwn_ != int(controller * 3 + overlay) || loggedScene_ != int(controller * 3 + sceneIndex))) {
             ++ownLogs_;
@@ -371,10 +391,30 @@ bool DirectCapture::readFrame(DirectFrame& result) {
             }
             result = frame;
             missCount.found = true;
+            blindReads_ = 0;
             return true;
         }
     }
+    if (dump[0]) glass::log("glass: %s", dump);   // вне замка чтения DC: запись журнала идёт долго
     return false;
+}
+
+void DirectCapture::noteBlind(const char* why, unsigned controller, uint32_t sw, uint32_t sh,
+                              const DcWindow (&windows)[3], char* dump, std::size_t size) {
+    if (dump[0] || windowDumps_ >= WindowDumps || ++blindReads_ < BlindDumpAfter) return;
+    blindReads_ = 0;
+    ++windowDumps_;
+    int n = std::snprintf(dump, size, "%s for %u reads; DC %u %ux%u:", why, BlindDumpAfter, controller, sw, sh);
+    for (unsigned i = 0; i < 3 && n > 0 && std::size_t(n) < size; ++i) {
+        const DcWindow& w = windows[i];
+        if (!w.options) {
+            n += std::snprintf(dump + n, size - std::size_t(n), " %c off;", char('A' + i));
+            continue;
+        }
+        n += std::snprintf(dump + n, size - std::size_t(n), " %c fmt %u src %ux%u ext %ux%u at %u,%u depth %u%s%s;",
+                           char('A' + i), w.format, w.srcX, w.srcY, w.extentX, w.extentY, w.x, w.y, w.depth,
+                           w.blockHeight ? " block" : " pitch", w.address ? "" : " no address");
+    }
 }
 
 void DirectCapture::release(Pin& pin) {
@@ -415,7 +455,7 @@ unsigned DirectCapture::releaseUnseen(uint64_t olderThanNs) {
     unsigned n = 0;
     for (auto& p : kept_) {
         if (!p.map.has_init || armTicksToNs(now - p.seenTick) < olderThanNs) continue;
-        release(p);
+        forget(p);
         ++n;
     }
     if (n) publishKept();
@@ -426,11 +466,69 @@ unsigned DirectCapture::releaseAll() {
     unsigned n = 0;
     for (auto& p : kept_) {
         if (!p.map.has_init) continue;
-        release(p);
+        forget(p);
         ++n;
     }
     if (n) publishKept();
     return n;
+}
+
+// Проверенный буфер: адрес у дисплея стабилен, пока буфер кто-то показывает (окно кадра, свопчейн игры), — следующая
+// проверка того же номера не нужна, пока адрес кадра не в нём; адрес в нём — закрепить его первым.
+void DirectCapture::noteSeen(uint32_t id, uint32_t address, uint32_t size) {
+    for (auto& s : seen_)
+        if (s.id == id) {
+            s.address = address;
+            s.size = size;
+            return;
+        }
+    seen_[seenNext_++ % SeenSlots] = { id, address, size };
+}
+
+// Закрепление снято (буфер дольше 3 с не на экране или окно спрятано), но буфер обычно жив: меню HOME держит свой пул с
+// загрузки, игра — свопчейн. До 05.12 номер при этом забывался: подсказки перебирались один раз за запуск, и окно,
+// снова показанное через несколько секунд (sys-quick, спрятанное меню, HUD монитора), искало буфер общим обходом сверху
+// вниз — секунды без стекла, а то и всё время показа (журнал 05.12, Марико: 24 запуска из 91 без живого фона).
+void DirectCapture::forget(Pin& p) {
+    if (!p.map.has_init) return;
+    const uint32_t id = p.map.id, address = p.address, size = uint32_t(p.map.size);
+    release(p);
+    noteSeen(id, address, size);
+    unsigned keep = 0;
+    uint32_t next[MaxRecent];
+    next[keep++] = id;
+    for (unsigned i = 0; i < recentCount_ && keep < MaxRecent; ++i)
+        if (recent_[i] != id) next[keep++] = recent_[i];
+    for (unsigned i = 0; i < keep; ++i) recent_[i] = next[i];
+    recentCount_ = keep;
+}
+
+uint32_t DirectCapture::markId() {
+    if (!censusStorage_) return 0;
+    NvMap marker{};
+    if (R_FAILED(nvMapCreate(&marker, censusStorage_, 0x1000, 0x1000, NvKind_Pitch, true))) return 0;
+    const uint32_t id = nvMapGetId(&marker);
+    nvMapClose(&marker);
+    return id;
+}
+
+void DirectCapture::rearm(const uint32_t* hints, unsigned hintCount, uint32_t appFloor) {
+    unsigned n = 0;
+    auto add = [&](uint32_t id) {
+        if (!id || n >= MaxHints) return;
+        for (unsigned i = 0; i < n; ++i)
+            if (hints_[i] == id) return;
+        hints_[n++] = id;
+    };
+    for (unsigned i = 0; i < recentCount_; ++i) add(recent_[i]);
+    for (unsigned i = 0; i < hintCount; ++i) add(hints[i]);
+    hintCount_ = n;
+    hintNext_ = 0;
+    if (appFloor != floor_) {
+        floor_ = appFloor;
+        upNext_ = appFloor ? (appFloor > UpMargin ? appFloor - UpMargin : 1) : 0;
+        if (appFloor) glass::log("glass: the game's display buffers are searched up from nvmap id %u too", appFloor);
+    }
 }
 
 unsigned DirectCapture::keptCount() const {
@@ -451,32 +549,34 @@ bool DirectCapture::isKept(uint32_t id) const {
 
 // Номер nvmap: открыть, закрепить в канале VIC, сравнить адрес. Совпал — закрепление остаётся (буфер свопчейна
 // понадобится снова), иначе снимается сразу: чужие закрепления занимают адресное пространство дисплея.
-bool DirectCapture::tryId(uint32_t id, DirectFrame& frame) {
+DirectCapture::Probe DirectCapture::tryId(uint32_t id, DirectFrame& frame) {
     for (const auto& k : kept_)
-        if (k.map.has_init && k.map.id == id) return false;
+        if (k.map.has_init && k.map.id == id) return Probe::Miss;
     const uint64_t address = frame.scene.address;
     for (const auto& s : seen_) {
         if (s.id != id) continue;
-        if (address < s.address || address >= uint64_t(s.address) + s.size) return false;
+        if (address < s.address || address >= uint64_t(s.address) + s.size) return Probe::Miss;
         break;
     }
     Pin p;
-    if (R_FAILED(ryzNvMapLoadRemote(&p.map, id))) return false;
+    if (R_FAILED(ryzNvMapLoadRemote(&p.map, id))) return Probe::Miss;
     if (p.map.size < MinBytes || p.map.size > MaxBytes || p.map.size < needBytes_) {
         nvMapClose(&p.map);
-        return false;
+        return Probe::Miss;
     }
     // Закрепляются только буферы обычной кучи (IOVMM), как у кадров vi и игр: когда закреплялось всё подряд от 64 КБ,
     // nvservices падала (2162-0002) посреди поиска при запущенном приложении. Куча не прочиталась — тоже не трогать.
     u32 heapMask = 0;
     if (R_FAILED(nvioctlNvmap_Param(nvMapGetFd(), p.map.handle, NvMapParam_Heap, &heapMask)) || heapMask != IovmmHeap) {
         nvMapClose(&p.map);
-        return false;
+        return Probe::Miss;
     }
     if (p.map.size > BigBytes) {
-        if (!bigBudget_) {   // в этот вызов уже был большой — номер вернётся в следующем обходе
+        // В этот вызов уже закрепляли большой пул — этот номер первым в следующем вызове. До 05.12 он пропускался до
+        // следующего полного обхода всех номеров: у игр свопчейн лежит в пуле 300 МБ, и стекло в игре ждало его 10 с.
+        if (!bigBudget_) {
             nvMapClose(&p.map);
-            return false;
+            return Probe::Later;
         }
         --bigBudget_;
     }
@@ -484,7 +584,7 @@ bool DirectCapture::tryId(uint32_t id, DirectFrame& frame) {
     const Result rc = nvioctlChannel_MapCommandBuffer(vic_, &args, 1, false);
     if (R_FAILED(rc) || !args.iova || args.iova == ~0u) {
         nvMapClose(&p.map);
-        return false;
+        return Probe::Miss;
     }
     p.address = args.iova;
     if (address >= p.address && address < uint64_t(p.address) + p.map.size) {
@@ -492,22 +592,14 @@ bool DirectCapture::tryId(uint32_t id, DirectFrame& frame) {
         release(slot);
         slot = p;
         publishKept();
-        if (!matchKept(frame)) return false;
+        if (!matchKept(frame)) return Probe::Miss;
         lastMatch_ = id;
         neighbor_ = 1;
-        return true;
+        return Probe::Found;
     }
-    bool known = false;
-    for (auto& s : seen_)
-        if (s.id == id) {
-            s.address = p.address;
-            s.size = p.map.size;
-            known = true;
-            break;
-        }
-    if (!known) seen_[seenNext_++ % SeenSlots] = { id, p.address, uint32_t(p.map.size) };
+    noteSeen(id, p.address, uint32_t(p.map.size));
     release(p);
-    return false;
+    return Probe::Miss;
 }
 
 bool DirectCapture::acquire(DirectFrame& frame) {
@@ -518,50 +610,71 @@ bool DirectCapture::acquire(DirectFrame& frame) {
     watchSignature_ = windowSignature(frame.scene);
     watchValid_ = true;
     if (matchKept(frame)) {
+        foundBy_ = "kept";
         misses_ = 0;
         return true;
     }
     bigBudget_ = 1;
     needBytes_ = windowBytes(frame.scene);
-    // Дисплей листает 2-3 буфера, адрес меняется почти каждый кадр.
-    if (frame.scene.address != lastAddress_) {
-        lastAddress_ = frame.scene.address;
-        // Новый адрес мог попасть в уже проверенный буфер (другой кадр того же пула) — его первым.
-        const uint64_t address = frame.scene.address;
-        for (const auto& s : seen_)
-            if (s.id && address >= s.address && address < uint64_t(s.address) + s.size && tryId(s.id, frame)) {
-                misses_ = 0;
-                return true;
-            }
+    // Уже проверенные буферы — первыми, если адрес кадра в одном из них: дисплей листает 2-3 буфера (или кадры одного
+    // пула), а после снятия закреплений (окно спрятали, буфер ушёл с экрана) проверенный буфер — тот же. До 05.12 они
+    // смотрелись только при смене адреса, и неизменный кадр меню HOME после повторного показа шёл общим обходом.
+    const uint64_t address = frame.scene.address;
+    for (const auto& s : seen_) {
+        if (!s.id || !s.size || address < s.address || address >= uint64_t(s.address) + s.size) continue;
+        const Probe r = tryId(s.id, frame);
+        if (r == Probe::Found) {
+            foundBy_ = "seen";
+            misses_ = 0;
+            return true;
+        }
+        if (r == Probe::Later) return false;
     }
     if (++misses_ % CeilingEvery == 0) {
         // Свежий верх поиска: номер новой своей метки (номера nvmap общие на всю систему и только растут).
-        NvMap marker{};
-        if (censusStorage_ && R_SUCCEEDED(nvMapCreate(&marker, censusStorage_, 0x1000, 0x1000, NvKind_Pitch, true))) {
-            const uint32_t id = nvMapGetId(&marker);
-            if (id > ceiling_) ceiling_ = id;
-            nvMapClose(&marker);
-        }
+        const uint32_t id = markId();
+        if (id > ceiling_) ceiling_ = id;
     }
     for (unsigned n = 0; n < IdsPerCall; ++n) {
         uint32_t id;
-        // Сначала номера, найденные в прошлые запуски (HOME — один и тот же пул с загрузки), потом соседи последнего
-        // найденного (+1, -1, +2, -2, ...), потом общий обход сверху вниз по кругу.
+        // Сначала номера, найденные раньше (снятые закрепления этого окна и glass_ids.txt всех окон: HOME — один и тот же
+        // пул с загрузки), потом соседи последнего найденного (+1, -1, +2, -2, ...), потом — через раз — вверх от номера
+        // на запуске игры и общий обход сверху вниз по кругу.
+        enum { Hint, Neighbor, Up, Down } source;
         if (hintNext_ < hintCount_) {
             id = hints_[hintNext_++];
+            source = Hint;
         } else if (neighbor_ && neighbor_ <= NeighborSpan * 2) {
             const uint32_t k = (neighbor_ + 1) / 2;
             id = (neighbor_ & 1) ? lastMatch_ + k : (lastMatch_ > k ? lastMatch_ - k : 0);
             ++neighbor_;
+            source = Neighbor;
             if (!id) continue;
+        } else if (upNext_ && (n & 1) == 0 && upNext_ <= ceiling_ && upNext_ < floor_ + UpSpan) {
+            id = upNext_++;
+            source = Up;
+            if (firstOwn_ && id >= firstOwn_ && id <= firstOwn_ + 64) continue;   // свои блоки
         } else {
             if (!nextId_ || nextId_ > ceiling_) nextId_ = ceiling_;
             id = nextId_--;
+            source = Down;
             if (firstOwn_ && id >= firstOwn_ && id <= firstOwn_ + 64) continue;   // свои блоки
         }
-        if (tryId(id, frame)) {
+        const Probe r = tryId(id, frame);
+        if (r == Probe::Found) {
+            foundBy_ = source == Hint ? "hint" : source == Neighbor ? "neighbor" : source == Up ? "up" : "down";
             misses_ = 0;
             return true;
+        }
+        if (r == Probe::Later) {
+            // Большой пул, а бюджет вызова исчерпан: тот же номер — первым в следующем вызове.
+            switch (source) {
+                case Hint: --hintNext_; break;
+                case Neighbor: --neighbor_; break;
+                case Up: --upNext_; break;
+                case Down: ++nextId_; break;
+            }
+            break;
         }
     }
     return false;
@@ -716,6 +829,8 @@ void DirectCapture::noteScene(const DcWindow& w) {
             DcReadGuard guard;
             ++stats_.sceneSwitches;
         }
+        // Другая сцена (игра <-> меню HOME, другое окно дисплея) — подсказки снова с начала: её буфер обычно среди них.
+        hintNext_ = 0;
         if (sceneLogs_ < 6) {
             ++sceneLogs_;
             glass::log("glass: scene moved: window %c of DC %u (%ux%u, depth %u) -> window %c of DC %u (%ux%u, depth %u)",

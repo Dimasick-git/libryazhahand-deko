@@ -971,8 +971,6 @@ namespace impl {
         ult::useSwipeToOpen         = getBool("swipe_to_open",        true);
         ult::useTextBorder          = getBool("text_border",          true);
         ult::useOpaqueScreenshots   = getBool("opaque_screenshots",   true);
-        tsl::water::setLevel(ult::stoi(getStr("water_level", "0")));   // «Вода в фоне», 0 — выключено
-        tsl::water::setSand(getStr("background_sand", "false") == "true");   // песок вместо воды
     
         // max_notifications — default to 8 so it's always clamped correctly
         {

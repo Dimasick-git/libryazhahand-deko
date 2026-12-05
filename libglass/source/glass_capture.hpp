@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Dimasick-git (RCU)
 #pragma once
 #include "glass_frame.hpp"
+#include <cstddef>
 #include <switch.h>
 
 namespace ryz::glass {
@@ -16,7 +17,15 @@ public:
     // hints — номера, найденные в прошлые разы (первыми).
     bool initialize(uint32_t firstOwnId, uint32_t latestOwnId, void* censusStorage, uint32_t overlayWidth,
                     uint32_t overlayHeight, const uint32_t* hints, unsigned hintCount);
+    // Поток захвата, когда окно снова на экране (и при старте): подсказки — первыми с начала списка. Сначала номера,
+    // чьи закрепления сняли (releaseUnseen/releaseAll), потом hints (glass_ids.txt: их пишут все окна). appFloor — номер
+    // nvmap на запуске игры (glass_app.txt, пишет sys-quick; 0 — неизвестен): от него поиск идёт ещё и вверх.
+    void rearm(const uint32_t* hints, unsigned hintCount, uint32_t appFloor);
+    // Номер свежей метки nvmap (номера общие на всю систему и только растут) — 0, если не вышло. Только поток захвата.
+    uint32_t markId();
     bool acquire(DirectFrame&);
+    // Чем нашёлся последний буфер: «hint», «seen», «neighbor», «up», «down» — для журнала.
+    const char* foundBy() const { return foundBy_; }
     // Из потока кадра: адрес готового кадра окна сцены прямо сейчас, если он в том же буфере nvmap. Читает только
     // регистры окна (без SMC) — дёшево, каждый кадр.
     bool refreshAddress(DirectFrame&) const;
@@ -74,10 +83,19 @@ private:
     static constexpr unsigned SeenSlots = 1024;
     Seen seen_[SeenSlots]{};
     unsigned seenNext_ = 0;
+    void noteSeen(uint32_t id, uint32_t address, uint32_t size);
     unsigned bigBudget_ = 0;                   // больших закреплений ещё можно в этом вызове
-    static constexpr unsigned MaxHints = 8;
+    static constexpr unsigned MaxHints = 12;
     uint32_t hints_[MaxHints]{};
     unsigned hintCount_ = 0, hintNext_ = 0;
+    // Номера найденных буферов, чьи закрепления сняты (буфер ушёл с экрана, окно спрятано): при повторном показе — первые.
+    static constexpr unsigned MaxRecent = 8;
+    uint32_t recent_[MaxRecent]{};
+    unsigned recentCount_ = 0;
+    // Поиск вверх от номера nvmap на запуске игры: её буферы создаются в начале её жизни, а сверху над ними — тысячи
+    // номеров окон и самой игры. upNext_ — следующий номер (0 — не ищем).
+    uint32_t floor_ = 0, upNext_ = 0;
+    const char* foundBy_ = "";
     uint32_t firstOwn_ = 0;
     DcWindow lastOverlay_{};                   // окно оверлея с прошлого чтения: на листании его адрес бывает 0
     bool haveOverlay_ = false;
@@ -91,7 +109,6 @@ private:
     uint32_t overlayWidth_ = 0, overlayHeight_ = 0;
     uint32_t nextId_ = 0, ceiling_ = 0, misses_ = 0;
     uint32_t lastMatch_ = 0, neighbor_ = 0;    // соседи последнего найденного номера — первыми
-    uint64_t lastAddress_ = 0;
     bool ready_ = false;
     void* censusStorage_ = nullptr;
     // Окно сцены последнего найденного кадра — его смотрит watch().
@@ -117,6 +134,12 @@ private:
     DcWindow lastScene_{};
     bool haveScene_ = false;
     unsigned sceneLogs_ = 0;
+    // Своего окна или сцены нет столько чтений подряд — окна дисплея в журнал (не чаще WindowDumps раз за запуск): по ним
+    // видно, собрала ли система слой оверлея вместе с другими (окна своего размера нет) и чем не подошла сцена.
+    unsigned blindReads_ = 0, windowDumps_ = 0;
+    bool asidLogged_ = false;
+    void noteBlind(const char* why, unsigned controller, uint32_t sw, uint32_t sh, const DcWindow (&windows)[3],
+                   char* dump, std::size_t size);
 
     void noteScene(const DcWindow&);
 
@@ -125,8 +148,13 @@ private:
                               uint32_t signature, const volatile uint32_t* regs) const;
     bool readFrame(DirectFrame&);
     bool matchKept(DirectFrame&);
-    bool tryId(uint32_t id, DirectFrame&);
+    // Номер проверен: не он (Miss), он (Found) или большой пул, а бюджет больших закреплений этого вызова исчерпан
+    // (Later) — его проверит следующий вызов, первым.
+    enum class Probe : uint8_t { Miss, Found, Later };
+    Probe tryId(uint32_t id, DirectFrame&);
     void release(Pin&);
+    // Снять закрепление найденного буфера и запомнить его: адрес — в проверенные, номер — в первые подсказки.
+    void forget(Pin&);
 };
 
 }  // namespace ryz::glass

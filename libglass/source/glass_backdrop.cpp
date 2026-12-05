@@ -29,6 +29,14 @@ unsigned g_releaseLogs = 0;
 // перезагрузки, с подсказкой он находится сразу, без перебора чужих буферов.
 constexpr char HintsPath[] = "sdmc:/config/ryazhahand/glass_ids.txt";
 constexpr unsigned MaxHints = 8;
+// Номер nvmap на запуске игры: «pid номер». Пишет sys-quick (живёт с загрузки и видит запуск), читают все окна: буферы
+// игры создаются в начале её жизни, и поиск от этого номера вверх находит их за доли секунды, а общий обход сверху вниз
+// идёт сквозь тысячи номеров окон и самой игры — секунды (журнал 05.12: пулы игр 300 МБ с номерами 1400–1760 при
+// номерах окон до 20000 находились через 3–11 с).
+constexpr char AppPath[] = "sdmc:/config/ryazhahand/glass_app.txt";
+#if IS_OVERLAY_APPLET_DIRECTIVE
+constexpr u64 AppPollNs = 250'000'000;     // запуск игры замечается не позже чем через столько
+#endif
 
 DirectCapture g_capture;
 Thread g_thread{};
@@ -62,6 +70,56 @@ void loadHints() {
         std::fclose(f);
     }
 }
+
+// Номер на запуске идущей сейчас игры (glass_app.txt); 0 — игры нет, файла нет или он о прошлой игре.
+uint32_t appFloor() {
+    u64 pid = 0;
+    if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || !pid) return 0;
+    unsigned long long filePid = 0;
+    unsigned floor = 0;
+    bool read = false;
+    if (FILE* f = std::fopen(AppPath, "r")) {
+        read = std::fscanf(f, "%llu %u", &filePid, &floor) == 2;
+        std::fclose(f);
+    }
+    return read && filePid == pid ? floor : 0;
+}
+
+// Окно снова на экране (или поток только начал): подсказки и номер игры — заново, их могли записать другие окна.
+void rearm() {
+    loadHints();
+    g_capture.rearm(g_hints, g_hintCount, appFloor());
+}
+
+#if IS_OVERLAY_APPLET_DIRECTIVE
+// sys-quick: запуск игры — номер свежей метки nvmap в glass_app.txt. Игра, уже шедшая при старте sys-quick, — без
+// номера: её буферы старше любой метки, поиск от неё вверх ничего бы не дал.
+void watchApplication() {
+    static u64 lastPoll = 0;
+    static bool first = true;
+    static u64 knownPid = 0;
+    if (lastPoll && nsSince(lastPoll) < AppPollNs) return;
+    lastPoll = armGetSystemTick();
+    u64 pid = 0;
+    if (R_FAILED(pmdmntGetApplicationProcessId(&pid))) pid = 0;
+    if (first) {
+        first = false;
+        knownPid = pid;
+        return;
+    }
+    if (pid == knownPid) return;
+    knownPid = pid;
+    if (!pid) return;
+    const uint32_t floor = g_capture.markId();
+    if (!floor) return;
+    if (FILE* f = std::fopen(AppPath, "w")) {
+        std::fprintf(f, "%llu %u\n", static_cast<unsigned long long>(pid), floor);
+        std::fclose(f);
+    }
+    glass::log("glass: a game started (pid %llu): its display buffers are newer than nvmap id %u",
+               static_cast<unsigned long long>(pid), floor);
+}
+#endif
 
 // Новый найденный номер — в начало списка подсказок.
 void remember(uint32_t id) {
@@ -107,11 +165,16 @@ void run(void*) {
     unsigned misses = 0, statsLines = 0;
     u64 statsTick = armGetSystemTick();
     bool idleReleased = true;   // на старте закреплений нет
+    bool active = true;         // подсказки на старте уже загружены (start)
     while (g_run.load(std::memory_order_acquire)) {
+#if IS_OVERLAY_APPLET_DIRECTIVE
+        watchApplication();
+#endif
         // Оверлей спрятан или «Размытие GPU» выключено — регистры дисплея не читаем, буфер не ищем. Дольше IdleReleaseNs —
         // закрепления чужих буферов снять: спрятанный оверлей живёт и после выхода игры.
         const u64 sinceFrame = nsSince(g_frameTick.load(std::memory_order_acquire));
         if (!glass::enabled() || sinceFrame > IdleNs) {
+            active = false;
             if (!idleReleased && (!glass::enabled() || sinceFrame > IdleReleaseNs)) {
                 idleReleased = true;
                 if (const unsigned n = g_capture.releaseAll()) logReleased("overlay hidden", n);
@@ -119,16 +182,20 @@ void run(void*) {
             svcSleepThread(50'000'000);
             continue;
         }
+        if (!active) {
+            active = true;
+            rearm();
+        }
         idleReleased = false;
         DirectFrame frame;
         if (g_capture.acquire(frame)) {
             // Найденный буфер сцены — в журнал при первой находке и смене (поиск без подсказки идёт секундами: по журналу
-            // видно, ждал ли оверлей буфер или кадр не брался по другой причине).
+            // видно, ждал ли оверлей буфер или кадр не брался по другой причине) и чем нашёлся.
             if (frame.id != g_loggedId && g_foundLogs < FoundLogs) {
                 ++g_foundLogs;
                 g_loggedId = frame.id;
-                glass::log("glass: display buffer id %u (%u KB) found after %u misses", frame.id,
-                           unsigned(frame.allocationBytes / 1024), misses);
+                glass::log("glass: display buffer id %u (%u KB) found after %u misses (%s)", frame.id,
+                           unsigned(frame.allocationBytes / 1024), misses, g_capture.foundBy());
             }
             misses = 0;
             publish(frame);
@@ -162,6 +229,7 @@ bool start(uint32_t firstOwnId, uint32_t ownNvmapId, void* census, uint32_t over
         glass::log("glass: display capture unavailable");
         return false;
     }
+    g_capture.rearm(g_hints, g_hintCount, appFloor());
     g_run.store(true, std::memory_order_release);
     // Оверлей вот-вот покажется: искать сразу, не дожидаясь первого кадра.
     g_frameTick.store(armGetSystemTick(), std::memory_order_release);

@@ -82,7 +82,7 @@ constexpr u8 DefaultStrength = 5;
 constexpr u64 HoldPrepareNs = 700'000'000;
 constexpr u64 HoldBackdropNs = 150'000'000;
 constexpr u32 UniformBytes = DK_UNIFORM_BUF_ALIGNMENT;
-constexpr u32 PresentUniformBytes = 0x600;   // композит: стекло и вода в фоне (shaders/present.frag, Params)
+constexpr u32 PresentUniformBytes = UniformBytes;   // композит: стекло (shaders/present.frag, Params)
 constexpr u32 CaptureCommandBytes = 0x4000;         // список захвата фона — одна отрисовка, пишется при смене буфера
 constexpr u32 RegionCommandBytes = 0x2000;          // списки композита в области стекла — по одному на образ свопчейна
 
@@ -127,18 +127,8 @@ struct Params {
     float panel[4];
     float misc[4];
     float glass[4];
-    float water[4];          // сила, время, ширина столбца, сколько частиц
-    float light[4];          // тяжесть на экране (вдоль дна, к дну) и уклон спокойной глади
-    float columns[96];       // высоты воды над дном (поток + рябь)
-    float drops[24 * 4];     // брызги и пузырьки: x, y, радиус, пузырёк ли
-    float foam[96];          // пена над ячейками, 0..1
 };
 static_assert(sizeof(Params) <= PresentUniformBytes, "Params не влезает в блок композита");
-
-// Вода в фоне (tsl::water): что процессор насчитал на этот кадр — water, light, columns, drops, foam подряд, как в Params.
-constexpr u32 WaterFloats = 4 + 4 + 96 + 24 * 4 + 96;
-float g_water[WaterFloats] = {};
-bool g_waterSet = false;   // ставит ryzGlassSetWater в этом кадре; ryzGpuBegin сбрасывает
 
 // Область стекла этого кадра — пиксели кадра оверлея (x0, y0, x1, y1): ставит ryzGlassSetRegion между ryzGpuBegin и
 // ryzGpuEnd (HUD монитора — рамка HUD); не поставили — весь кадр. Захват и ступени размытия считаются только в ней.
@@ -1100,17 +1090,6 @@ extern "C" void ryzGlassSetRegion(s32 x, s32 y, s32 w, s32 h) {
     g_regionSet = true;
 }
 
-// Вода этого кадра: зовёт рамка оверлея между ryzGpuBegin и ryzGpuEnd; не позвала — воды в кадре нет.
-extern "C" void ryzGlassSetWater(const float* data, u32 count) {
-    if (!data || count > WaterFloats) {
-        g_waterSet = false;
-        return;
-    }
-    std::memset(g_water, 0, sizeof(g_water));
-    std::memcpy(g_water, data, count * sizeof(float));
-    g_waterSet = true;
-}
-
 extern "C" void ryzGpuStart(NWindow*, u32 width, u32 height, const float layerRect[4]) {
     if (!g.configured || g_job.started) return;
     g_job.width = width;
@@ -1174,7 +1153,6 @@ extern "C" bool ryzGpuAttach(NWindow* window, void** buffer, u32* bufferSize) {
 }
 
 extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
-    g_waterSet = false;
     g_regionSet = false;
     g_outsideClear = false;
     if (g.lost) return nullptr;
@@ -1317,7 +1295,6 @@ extern "C" void ryzGpuEnd(void) {
     params.glass[0] = float(GlassBackgroundAlpha) / 15.0f;
     params.glass[1] = GlassSaturation;
     params.glass[2] = PanelGlassBrightness;
-    if (g_waterSet) std::memcpy(params.water, g_water, sizeof(g_water));
     std::memcpy(g.paramMem.getCpuAddr(), &params, sizeof(params));
     if (g.captureThisFrame && !unchanged) writeCaptureParams(g.frame);
     // Захват уходит на видеочип сразу, до acquireImage: за ним в очереди встаёт ожидание освобождения образа свопчейна
