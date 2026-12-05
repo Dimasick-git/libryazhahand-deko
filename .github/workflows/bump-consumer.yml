@@ -95,11 +95,12 @@ jobs:
         if: steps.bump.outputs.changed == '1' || inputs.force-build
         shell: bash
         env:
-          BUILD: ${{ inputs.build }}
+          DEKO_BUILD: ${{ inputs.build }}
         run: |
           export DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
-          printf '%s\n' "$BUILD" > "$RUNNER_TEMP/deko-build.sh"
-          bash -eo pipefail "$RUNNER_TEMP/deko-build.sh"
+          printf '%s\n' "$DEKO_BUILD" > "$RUNNER_TEMP/deko-build.sh"
+          # Скрипт — без DEKO_BUILD в окружении: make подхватывает окружение, а имя BUILD у Makefile своё.
+          env -u DEKO_BUILD bash -eo pipefail "$RUNNER_TEMP/deko-build.sh"
 
       - name: Commit to deko-sync branch
         id: push
