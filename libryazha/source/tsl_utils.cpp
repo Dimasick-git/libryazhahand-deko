@@ -605,8 +605,8 @@ namespace ult {
     
     u16 activeHeaderHeight = 98;
 
-    // Док-режим — по режиму производительности apm. apm — на запрос и сразу прочь (сессию у сервера apm в ptm не держим:
-    // с удержанием игры падали в nn::apm::SetPerformanceConfiguration, 03.12), а ответ — из памяти не дольше секунды:
+    // Док-режим — по режиму производительности apm. apm — на запрос и сразу прочь (сессию у сервера apm в ptm не
+    // держим: с удержанием игры падали в nn::apm::SetPerformanceConfiguration), а ответ — из памяти не дольше секунды:
     // зовут раз в 300 мс (вылет под TV) и звук, и каждый вызов — это новые сессии apm.
     [[gnu::noinline]] bool consoleIsDocked() {
         static std::atomic<u64> s_checkedNs{0};

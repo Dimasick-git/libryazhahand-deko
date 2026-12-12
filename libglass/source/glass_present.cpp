@@ -43,6 +43,7 @@ constexpr char LogPath[] = "sdmc:/config/ryazhahand/glass.log";
 constexpr char OffPath[] = "sdmc:/config/ryazhahand/glass_off.flag";
 // Проверка A/B на консоли: стекло HUD монитора не идёт за кадрами игры — темп захвата как у панелей (5 раз в секунду).
 constexpr char FollowOffPath[] = "sdmc:/config/ryazhahand/glass_follow_off.flag";
+constexpr char EconomyPath[] = "sdmc:/config/ryazhahand/glass_economy.flag";
 constexpr u32 TransferMemoryBytes = 0x300000;       // с 512 КБ канал видеочипа не создаётся (0x235C)
 constexpr u32 CommandBytes = 0x10000;
 // Проба до перехвата окна: ответ видеочипа приходит за доли миллисекунды, секунда — с большим запасом.
@@ -60,8 +61,8 @@ constexpr u8 GlassBackgroundAlpha = 6;
 constexpr float GlassSaturation = 1.3f;            // размытие гасит цвет — вернуть
 constexpr float PanelGlassBrightness = 0.35f;      // стекло под подложками и таблицами — темнее, текст не просвечивает
 // Стекло: образ захвата (четверть панели) и ступени вдвое меньше; размытие — вниз до последней и обратно (dual Kawase).
-// Образ захвата — четверть кадра оверлея: тексель — участок 4x4 пикселей, захват усредняет в нём 4 точки буфера. До
-// 04.12 была половина — проходы размытия шли по вчетверо большему числу пикселей (при открытом оверлее игры теряли FPS).
+// Образ захвата — четверть кадра оверлея: тексель — участок 4x4 пикселей, захват усредняет в нём 4 точки буфера.
+// Половина кадра давала проходам размытия вчетверо больше пикселей.
 constexpr unsigned BaseShift = 2;
 constexpr unsigned BlurLevels = 5;   // образы: захват и до 4 ступеней вниз; сила берёт первые levels
 // Сила «Размытия GPU» (ключ glass_strength, ползунок в меню): ступеней Kawase и шаг выборки на ступени, в текселях
@@ -139,12 +140,11 @@ constexpr s32 RegionAlign = 16;   // область выравнивается �
 constexpr s32 LevelMargin = 6;    // запас на каждой ступени размытия: проходы читают соседей на ширину размытия
 // Композит в области: запас вокруг рамки HUD шире, чем у захвата, — под свечение текста и сглаженные края рамки.
 constexpr s32 CompositePad = 24;
-// Захват фона — не чаще, чем видно глазу. Без игры (меню HOME) — до ~30 раз в секунду. В игре каждый захват — работа
-// видеочипа, который оверлей делит с игрой: 10 раз в секунду, пока оверлеем пользуются, 5 — без ввода дольше 2 с и в
-// режимах монитора без своей рамки (полный режим, панели); между захватами — прошлое размытие (04.12: «при открытом
-// Ryazha-clk FPS падает на 50 %»). HUD монитора (своя рамка, композит только в ней) идёт за кадрами игры: захват на
-// каждом новом кадре сцены, между кадрами интерфейса — кадры стекла (ryzGlassFollowFrame). 04.12, Марико: «в статмонах
-// размытие выдаёт фпс 10, а не сколько кадров в игре» — под HUD размытый кадр менялся 3-4 раза в секунду.
+// Захват фона — каждый новый кадр сцены, до частоты экрана: размытие идёт вровень с игрой и меню HOME. Тот же кадр
+// сцены заново не захватывается. Экономия (glass_economy.flag) — для тяжёлых игр, где каждый захват отнимает у игры
+// время видеочипа: без игры — до ~30 захватов в секунду, в игре — 10, пока оверлеем пользуются, и 5 без ввода дольше 2 с
+// и в режимах монитора без своей рамки; между захватами — прошлое размытие, окно в игре без ввода — ~20 кадров в
+// секунду (tesla.hpp). HUD монитора со своей рамкой идёт за кадрами игры и в экономии (ryzGlassFollowFrame).
 constexpr u64 CaptureMinIntervalNs = 33'000'000;
 constexpr u64 GameCaptureIntervalNs = 100'000'000;
 constexpr u64 GameIdleCaptureIntervalNs = 200'000'000;
@@ -152,11 +152,12 @@ std::atomic<bool> g_inGame{false};   // темп от главного цикл�
 std::atomic<bool> g_active{true};
 std::atomic<bool> g_follow{false};   // режим монитора (ryzGlassSetFollow); за игрой — только кадры с рамкой HUD
 bool g_followOff = false;            // glass_follow_off.flag при запуске
+bool g_economy = false;              // glass_economy.flag при запуске
 // Кадр рисовал только в области стекла (ryzGlassSetOutsideClear): за ней интерфейс прозрачен. Сбрасывает ryzGpuBegin.
 bool g_outsideClear = false;
 
 u64 captureIntervalNs(bool followGame) {
-    if (followGame) return 0;   // каждый новый кадр сцены; тот же кадр не захватывается и так
+    if (followGame || !g_economy) return 0;   // каждый новый кадр сцены; тот же кадр не захватывается и так
     if (!g_inGame.load(std::memory_order_relaxed)) return CaptureMinIntervalNs;
     return g_active.load(std::memory_order_relaxed) ? GameCaptureIntervalNs : GameIdleCaptureIntervalNs;
 }
@@ -769,9 +770,9 @@ void countFrame() {
 }
 
 // Импорт буфера nvmap чужого процесса (кадр игры, меню HOME) держит его память: пока импорт есть, nvservices не снимает
-// отображение буфера, и после выхода игры её память не возвращается пулу приложений — pm ждёт её и не запускает следующую
-// игру (04.12, Марико: «повторный запуск игры вешает HOS»). Снимаются импорты буферов, которых поток захвата уже не держит
-// (нет на экране дольше 3 с: игра вышла, сверху меню HOME, новый свопчейн), и все — перед сном спрятанного окна.
+// отображение буфера, и после выхода игры её память не возвращается пулу приложений — pm ждёт её и не запускает
+// следующую игру. Снимаются импорты буферов, которых поток захвата уже не держит (нет на экране дольше 3 с: игра вышла,
+// сверху меню HOME, новый свопчейн), и все — перед сном спрятанного окна.
 constexpr unsigned ImportLogs = 24;   // строк о снятых импортах — не больше за запуск
 unsigned g_importLogs = 0;
 
@@ -903,6 +904,11 @@ void configure() {
         std::fclose(f);
         g_followOff = true;
         log("glass: glass_follow_off.flag: the HUD glass does not follow the game frames");
+    }
+    if (FILE* f = std::fopen(EconomyPath, "r")) {
+        std::fclose(f);
+        g_economy = true;
+        log("glass: glass_economy.flag: captures at most 30 a second without a game, 10 and 5 in a game");
     }
     // «Размытие GPU» выключено в настройках темы меню — оверлей как без стекла: кадры через libnx.
     // Сила — glass_strength (0..8); без него — glass_blur: false — это 0, иначе 5.
@@ -1041,6 +1047,9 @@ extern "C" void ryzGlassSetPace(bool inGame, bool active) {
     g_inGame.store(inGame, std::memory_order_relaxed);
     g_active.store(active, std::memory_order_relaxed);
 }
+
+// Экономия стекла (glass_economy.flag): главный цикл Tesla в игре без ввода тогда реже рисует окно.
+extern "C" bool ryzGlassEconomy(void) { return g_economy; }
 
 // Режим монитора (главный цикл Tesla, каждый кадр): HUD со своей рамкой идёт за кадрами игры — захват каждого нового
 // кадра сцены, между кадрами интерфейса — кадры стекла (ryzGlassFollowFrame из ограничителя кадров Renderer::startFrame).

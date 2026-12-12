@@ -3,9 +3,8 @@
 
 using namespace dk::detail;
 
-// libglass: nvmap allocation by its global id. libnx nvMapLoadRemote also queries
-// NvMapParam_Kind, which nvservices answers with BadValue (0x195C, HOS 23,
-// 17.10) - every import failed. Only the handle and the size are needed.
+// libglass: nvmap allocation by its global id. libnx nvMapLoadRemote also queries NvMapParam_Kind, which nvservices
+// answers with BadValue (0x195C on HOS 23), so every import failed. Only the handle and the size are needed.
 extern "C" Result ryzNvMapLoadRemote(NvMap* m, uint32_t id)
 {
 	*m = {};
