@@ -1608,6 +1608,11 @@ namespace tsl {
     /// every am message.
     OverlayAppletAction overlayAppletHandleMessage(u32 message, bool overlayOpen);
 
+    /// Optional: every am message except the buttons above, from the message thread, before libnx handles it. The
+    /// application may act on messages the library does not need: 100 (HOME pressed twice, the system "Zoom") or 30 (the
+    /// operation mode changed).
+    void overlayAppletOnMessage(u32 message) __attribute__((weak));
+
     // am owns the overlay applet's layer; vi may refuse cosmetic tweaks to it.
     #define TSL_LAYER_SETUP(expr) ((void)(expr))
 
@@ -23011,8 +23016,10 @@ extern "C" {
                 if (button) {
                     if (message != 21 || tsl::overlayAppletClaimLongHome())
                         tsl::overlayAppletPendingMessages.fetch_or(tsl::overlayAppletMessageBit(message), std::memory_order_acq_rel);
-                } else if (!appletProcessMessage(message)) {
-                    tsl::overlayAppletExitRequested.store(true, std::memory_order_release);
+                } else {
+                    if (tsl::overlayAppletOnMessage) tsl::overlayAppletOnMessage(message);
+                    if (!appletProcessMessage(message))
+                        tsl::overlayAppletExitRequested.store(true, std::memory_order_release);
                 }
                 // В журнал — после кнопки и через очередь: запись на карту не откладывает показ панели.
                 if (logged < 64 && tsl::overlayAppletLogEnabled()) {
