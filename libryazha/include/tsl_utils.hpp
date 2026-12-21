@@ -70,6 +70,7 @@ namespace ult {
     // conversions, flags, widths, results and 0 on overflow or an unknown conversion), %z / %Z / %s
     // from that zone.
     void readTimeZone();                         // (__appInit, with the time service open)
+    bool consoleCalendar(time_t& seconds, struct tm& out);
     struct tm* localTime(time_t t, struct tm* out);
     size_t formatTime(char* s, size_t maxsize, const char* format, const struct tm* t);
 

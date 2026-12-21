@@ -7292,7 +7292,9 @@ namespace tsl {
                 if (!ult::hideClock) {
                     if (currentTime != lastTimeUpdate || ult::languageWasChanged.load(std::memory_order_acquire)) {
                         struct tm tmNow;
-                        ult::formatTime(timeStr, sizeof(timeStr), ult::datetimeFormat.c_str(), ult::localTime(currentTime, &tmNow));
+                        time_t epoch = currentTime;
+                        if (!ult::consoleCalendar(epoch, tmNow)) ult::localTime(currentTime, &tmNow);
+                        ult::formatTime(timeStr, sizeof(timeStr), ult::datetimeFormat.c_str(), &tmNow);
                         ult::localizeTimeStr(timeStr);
                         lastTimeUpdate = currentTime;
                     }

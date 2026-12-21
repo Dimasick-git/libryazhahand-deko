@@ -53,6 +53,29 @@ namespace ult {
         }
     }
 
+    bool consoleCalendar(time_t& seconds, struct tm& out) {
+        if (R_FAILED(timeInitialize())) return false;
+        u64 epoch = 0;
+        TimeCalendarTime c{};
+        TimeCalendarAdditionalInfo info{};
+        bool ok = R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &epoch)) &&
+                  R_SUCCEEDED(timeToCalendarTimeWithMyRule(epoch, &c, &info));
+        timeExit();
+        if (!ok) return false;
+        seconds = static_cast<time_t>(epoch);
+        out = {};
+        out.tm_year = c.year - 1900;
+        out.tm_mon = c.month - 1;
+        out.tm_mday = c.day;
+        out.tm_hour = c.hour;
+        out.tm_min = c.minute;
+        out.tm_sec = c.second;
+        out.tm_wday = info.wday;
+        out.tm_yday = info.yday;
+        out.tm_isdst = info.DST != 0;
+        return true;
+    }
+
     void readTimeZone() {
         u64 now;
         TimeCalendarAdditionalInfo info;

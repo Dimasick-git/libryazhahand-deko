@@ -24,11 +24,8 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 
-// __nx_time_service_type is a weak symbol defined in libnx's time.c but is
-// intentionally NOT declared in time.h. Provide an extern "C" declaration at
-// file scope (the only place C++ allows linkage-specification declarations) so
-// the compiler can see it before we use it inside syncNtpIfPending().
-extern "C" TimeServiceType __nx_time_service_type;
+#include "ryz_ntp.hpp"
+#include <unistd.h>
 
 namespace ult {
 
@@ -54,121 +51,48 @@ static bool hasInternetAccess() {
 // Core NTP sync logic. ntpUrl is the hostname (no port). Caller must have
 // already set up sockets (socketInitialize) before calling this. Returns true
 // if the clock was successfully updated.
-static bool syncNtpCore(const std::string& ntpUrl) {
-    // Minimal 48-byte NTP packet (LI=0, VN=3, Mode=3 → 0x1B)
-    uint8_t packet[48] = {};
-    packet[0] = 0x1B;
-
-    // DNS on Switch resolves through the BSD socket service, which socketInitialize()
-    // (called by the caller before us) already set up. No nifmInitialize needed here.
-    struct addrinfo hints = {}, *res = nullptr;
-    hints.ai_family   = AF_INET;
+static u64 NetworkSample(const char* host) {
+    addrinfo hints{}, *list = nullptr;
+    hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
-    int gaErr = getaddrinfo(ntpUrl.c_str(), "123", &hints, &res);
-    if (gaErr != 0 || !res) {
-        #if USING_LOGGING_DIRECTIVE
-        if (!disableLogging)
-            logMessage("NTP: getaddrinfo failed (" + std::to_string(gaErr) + ")");
-        #endif
-        return false;
+    if (getaddrinfo(host, "123", &hints, &list) || !list) return 0;
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    const bool connected = sock >= 0 && connect(sock, list->ai_addr, list->ai_addrlen) == 0;
+    freeaddrinfo(list);
+    if (!connected) { if (sock >= 0) close(sock); return 0; }
+    timeval timeout{2, 0};
+    u8 request[48]{}, reply[512]{};
+    request[0] = 0x23;
+    randomGet(request + 40, 8);
+    u64 sample = 0;
+    const u64 start = armGetSystemTick();
+    if (!setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) &&
+        !setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) &&
+        send(sock, request, sizeof(request), 0) == sizeof(request)) {
+        const auto n = recv(sock, reply, sizeof(reply), 0);
+        if (n >= 48 && armTicksToNs(armGetSystemTick() - start) <= 2000000000ULL)
+            sample = ntp::parse(reply, n, request + 40);
     }
-
-    int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (sock < 0) {
-        #if USING_LOGGING_DIRECTIVE
-        if (!disableLogging)
-            logMessage("NTP: socket() failed");
-        #endif
-        freeaddrinfo(res);
-        return false;
-    }
-
-    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    bool synced = false;
-    ssize_t sent = sendto(sock, packet, sizeof(packet), 0, res->ai_addr, res->ai_addrlen);
-    if (sent > 0) {
-        struct sockaddr_storage addr;
-        socklen_t addrLen = sizeof(addr);
-        // Use >= sizeof(packet): some servers append extension fields, making the
-        // response longer than 48 bytes. recvfrom truncates to the buffer and still
-        // returns sizeof(packet), but == 48 is needlessly fragile.
-        ssize_t received = recvfrom(sock, packet, sizeof(packet), 0,
-                                    (struct sockaddr*)&addr, &addrLen);
-        if (received >= static_cast<ssize_t>(sizeof(packet))) {
-            // Transmit timestamp sits at bytes 40–43 (seconds, big-endian)
-            uint32_t ntpSecs;
-            memcpy(&ntpSecs, packet + 40, 4);
-            time_t ntpTime = static_cast<time_t>(ntohl(ntpSecs)) - 2208988800UL;
-
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("NTP: received ntpTime=" + std::to_string(ntpTime));
-            #endif
-
-            // Sanity check: must be after Nintendo Switch launch (Jan 1 2017)
-            if (ntpTime > 1483228800L) {
-                // Two requirements for a successful timeSetCurrentTime on Switch:
-                //
-                // 1. Service type must be TimeServiceType_System (time:s).
-                //    time:u (the default) does not expose SetCurrentTime at all,
-                //    causing MAKERESULT(116,1) from the time sysmodule.
-                //    __nx_time_service_type is declared extern "C" at file scope
-                //    above (C++ forbids linkage-spec declarations inside functions).
-                //
-                // 2. Clock type must be TimeType_NetworkSystemClock.
-                //    This is what every working Switch NTP homebrew targets
-                //    (QuickNTP, NX-ntpc, switch-time). TimeType_LocalSystemClock
-                //    yields MAKERESULT(116,1) from the time sysmodule even with
-                //    time:s open — it requires different internal permissions.
-                //    NetworkSystemClock is the standard homebrew-accessible target.
-                TimeServiceType savedServiceType = __nx_time_service_type;
-                __nx_time_service_type = TimeServiceType_System;
-                Result initRc = timeInitialize();
-                __nx_time_service_type = savedServiceType; // restore immediately
-
-                if (R_SUCCEEDED(initRc)) {
-                    Result rc = timeSetCurrentTime(TimeType_NetworkSystemClock,
-                                                   static_cast<uint64_t>(ntpTime));
-                    synced = R_SUCCEEDED(rc);
-                    timeExit();
-                    #if USING_LOGGING_DIRECTIVE
-                    if (!disableLogging)
-                        logMessage("NTP: timeSetCurrentTime rc=0x" +
-                                   [](uint32_t v){ char buf[16]; snprintf(buf,sizeof(buf),"%08X",v); return std::string(buf); }(rc) +
-                                   " synced=" + (synced ? "true" : "false"));
-                    #endif
-                } else {
-                    #if USING_LOGGING_DIRECTIVE
-                    if (!disableLogging)
-                        logMessage("NTP: timeInitialize(System) failed rc=0x" +
-                                   [](uint32_t v){ char buf[16]; snprintf(buf,sizeof(buf),"%08X",v); return std::string(buf); }(initRc));
-                    #endif
-                }
-            } else {
-                #if USING_LOGGING_DIRECTIVE
-                if (!disableLogging)
-                    logMessage("NTP: ntpTime out of range: " + std::to_string(ntpTime));
-                #endif
-            }
-        } else {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("NTP: recvfrom returned " + std::to_string(received));
-            #endif
-        }
-    } else {
-        #if USING_LOGGING_DIRECTIVE
-        if (!disableLogging)
-            logMessage("NTP: sendto failed (" + std::to_string(sent) + ")");
-        #endif
-    }
-
     close(sock);
-    freeaddrinfo(res);
-    return synced;
+    return sample;
+}
+
+static bool syncNtpCore(const std::string& ntpUrl) {
+    const u64 first = NetworkSample(ntpUrl.c_str());
+    if (!first) return false;
+    const u64 second = NetworkSample(ntpUrl == "time.cloudflare.com" ? "pool.ntp.org" : "time.cloudflare.com");
+    if (!ntp::agree(first, second)) return false;
+    Service root{}, network{};
+    Result rc = smGetService(&root, "time:s");
+    if (R_SUCCEEDED(rc)) {
+        rc = serviceDispatch(&root, 1, .out_num_objects = 1, .out_objects = &network);
+        if (R_SUCCEEDED(rc)) {
+            rc = serviceDispatchIn(&network, 1, second);
+            serviceClose(&network);
+        }
+        serviceClose(&root);
+    }
+    return R_SUCCEEDED(rc);
 }
 
 // Socket configuration shared by downloads and the NTP sync
