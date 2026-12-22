@@ -14327,10 +14327,11 @@ namespace tsl {
         };
 
         /**
-         * @brief Compact textual toggle matching CompactListItem.
+         * @brief Compact toggle matching CompactListItem.
          *
-         * The state remains an ON/OFF value even when the global Switch2 theme is
-         * active, so dense settings lists keep a stable right-aligned value column.
+         * A compact row (mini height, no separators) with the toggle's own value:
+         * the Switch 2 sliding switch while ult::useSwitch2Style is on, as every
+         * toggle in Ultrahand, and the ON/OFF text when that style is off.
          */
         class CompactToggleListItem : public ToggleListItem {
         public:
@@ -14341,12 +14342,6 @@ namespace tsl {
                 : ToggleListItem(text, initialState, onValue, offValue, true, delayedHandle) {}
 
             void drawSeparators(gfx::Renderer*) override {}
-
-        protected:
-            void drawValue(gfx::Renderer* renderer, s32 yOffset,
-                           bool useClickTextColor) override {
-                ListItem::drawValue(renderer, yOffset, useClickTextColor);
-            }
         };
 
 
