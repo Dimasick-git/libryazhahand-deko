@@ -313,6 +313,12 @@ void destroy() {
 // образ свопчейна, без вывода). Не ответил — окно остаётся у libnx.
 bool probe(const char* what, DkCmdList list) {
     if (list) g.queue.submitCommands(list);
+    // flush, acquireImage и presentImage очереди в состоянии ошибки deko3d не возвращает, а роняет процесс
+    // (diagAbort 2359-0001, падал загрузчик оверлеев) — до них проверять самим.
+    if (g.queue.isInErrorState()) {
+        log("probe %s: queue in error state", what);
+        return false;
+    }
     dk::Fence fence;
     g.queue.signalFence(fence, true);
     g.queue.flush();
@@ -742,8 +748,9 @@ void writeCaptureParams(const backdrop::Frame& f) {
 }
 
 // Захват кадра g.frame — на видеочип сразу, до acquireImage (см. ryzGpuEnd); его размытие — фон кадров до следующего.
-void submitCapture() {
+bool submitCapture() {
     g.queue.submitCommands(g.captureList);
+    if (g.queue.isInErrorState()) return false;
     g.queue.flush();
     g.cachedBlur = true;
     g.capturedValid = true;
@@ -754,6 +761,7 @@ void submitCapture() {
     g.lastCaptureTick = armGetSystemTick();
     g.lastCaptured = true;
     ++g.captures;
+    return true;
 }
 
 // Кадр выведен (кадр интерфейса или кадр стекла): счёт и журнал на 600-м и 3600-м.
@@ -839,13 +847,20 @@ bool followFrame() {
     if (!backdrop::refresh(f) || !ensureSource(f)) return false;
     g.frame = f;
     writeCaptureParams(f);
-    submitCapture();
+    if (!submitCapture()) {
+        lose("GPU queue error");
+        return false;
+    }
     const int slot = g.queue.acquireImage(g.swapchain);
     if (slot < 0 || slot >= int(SwapImages)) {
         lose("bad swapchain slot");
         return false;
     }
     g.queue.submitCommands(compositeList(slot));
+    if (g.queue.isInErrorState()) {
+        lose("GPU queue error");
+        return false;
+    }
     g.lastSlot = slot;
     g.queue.signalFence(g.done, true);
     g.queue.presentImage(g.swapchain, slot);
@@ -1309,7 +1324,10 @@ extern "C" void ryzGpuEnd(void) {
     // Захват уходит на видеочип сразу, до acquireImage: за ним в очереди встаёт ожидание освобождения образа свопчейна
     // (а то и сам вызов ждёт) — это следующая граница кадра, и захват читал бы буфер сцены, который на ней уже отдали
     // обратно (на OLED стекло от этого мерцало). Композит интерфейса — после, поверх готового фона.
-    if (g.captureThisFrame && !unchanged && g.captureList) submitCapture();
+    if (g.captureThisFrame && !unchanged && g.captureList && !submitCapture()) {
+        lose("GPU queue error");
+        return;
+    }
     if (throttled) ++g.throttledFrames;
     else if (unchanged) ++g.unchangedFrames;
     const int slot = g.queue.acquireImage(g.swapchain);
@@ -1318,6 +1336,10 @@ extern "C" void ryzGpuEnd(void) {
         return;
     }
     g.queue.submitCommands(compositeList(slot));
+    if (g.queue.isInErrorState()) {
+        lose("GPU queue error");
+        return;
+    }
     g.lastSlot = slot;
     if (!g.firstFrameTick) g.firstFrameTick = armGetSystemTick();
     // Метка конца переноса — до вывода: presentImage отправляет видеочипу всё накопленное, и её тоже. Поставленная
