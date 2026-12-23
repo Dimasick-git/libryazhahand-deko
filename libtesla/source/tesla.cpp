@@ -1745,7 +1745,10 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
     auto fc = [renderer, fadeAlpha](Color c) {
         return renderer->a2(applyAlpha(c, fadeAlpha));
     };
-    const Color fadedBgColor    = fc(defaultBackgroundColor);
+    // Over an open window the box is solid: its own text shining through made the message hard to read
+    Color bgColor = defaultBackgroundColor;
+    if (!promptOnly && ult::currentForeground.load(std::memory_order_acquire)) bgColor.a = 0xF;
+    const Color fadedBgColor    = fc(bgColor);
     const Color fadedTextColor  = fc(notificationTextColor);
     const Color fadedTitleColor = fc(notificationTitleColor);
     const Color fadeTimeColor   = fc(notificationTimeColor);

@@ -41,6 +41,7 @@
 #pragma once
 #include "gui_stack.hpp"
 #include "notification_kind.hpp"
+#include "pads.hpp"
 #include "status_icons.hpp"
 
 #pragma GCC diagnostic push
@@ -476,7 +477,7 @@ extern "C" {
     // Сколько первый кадр процесса ждал видеочип и буфер дисплея, мс; отдаёт один раз — для журнала окон.
     void ryzGlassFirstFrameWaits(u32* prepareMs, u32* backdropMs) __attribute__((weak));
     // libryazha (haptics.cpp): стили контроллеров, сколько вибраций ушло и ответ hid на последнюю — для журнала окон.
-    void ryzHapticsState(u32* handheldStyle, u32* player1Style, u32* sends, Result* lastRc) __attribute__((weak));
+    void ryzHapticsState(int* pad, u32* style, u32* sends, Result* lastRc) __attribute__((weak));
     // Конец __appExit: память, взятая сверх кучи оверлея, — обратно системе.
     void ryzAfterAppExit(void) __attribute__((weak));
     // Стекло на лету (переключатель «Размытие GPU» в меню; ключ glass_blur в config/ryazhahand/config.ini): выключено —
@@ -20457,28 +20458,13 @@ namespace tsl {
             // не дольше секунды.
             
         
-            // Allow only Player 1 and handheld mode
-            HidNpadIdType id_list[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
-
             // Настройка кнопок и состояние HOME ниже будят событие HOME у соседей — метка до них.
             if (!overlayAppletMode) dock::announceHomeActivate();
 
-            // Configure HID system to only listen to these IDs
-            hidSetSupportedNpadIdType(id_list, 2);
-            
-            // Configure input for up to 2 supported controllers (P1 + Handheld).
-            // NpadGc included so GameCube controllers (USB adapter) can drive the
-            // overlay UI too — libnx padUpdate() reads HidNpadGcState natively
-            // (see Dimasick-git/RyazhaTune#33).
-            padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt | HidNpadStyleTag_NpadGc);
-            
-            // Initialize separate pad states for both controllers
-            auto pad_p1_ptr = std::make_unique<PadState>();
-            auto pad_handheld_ptr = std::make_unique<PadState>();
-            PadState& pad_p1 = *pad_p1_ptr;
-            PadState& pad_handheld = *pad_handheld_ptr;
-            padInitialize(&pad_p1, HidNpadIdType_No1);
-            padInitialize(&pad_handheld, HidNpadIdType_Handheld);
+            // All controllers, any mix of Joy-Con (pads.hpp); on the heap: this thread's stack is small
+            const Result padsRc = pads::configure();
+            const auto controllersPtr = std::make_unique<pads::Reader>();
+            pads::Reader& controllers = *controllersPtr;
             
             // Touch screen init
             hidInitializeTouchScreen();
@@ -20489,11 +20475,11 @@ namespace tsl {
             if (!overlayAppletMode) {
                 dock::announceHomeActivate();
                 dock::log("home state: activate rc=0x%x", static_cast<unsigned>(hidsysActivateHomeButton()));
+                dock::log("controllers: handheld mode with one Joy-Con rc=0x%x", static_cast<unsigned>(padsRc));
             }
             
-            // Clear any stale input from both controllers
-            padUpdate(&pad_p1);
-            padUpdate(&pad_handheld);
+            // What is held already is not a press
+            controllers.update();
 
             //ult::initHaptics(); // initialize rumble
             
@@ -20663,9 +20649,7 @@ namespace tsl {
                 }
             #endif
                 
-                // Scan for input changes from both controllers
-                padUpdate(&pad_p1);
-                padUpdate(&pad_handheld);
+                controllers.update();
                 
                 // Read in HID values
                 {
@@ -21030,19 +21014,16 @@ namespace tsl {
                         }
                     }
                     
-                    // Combine inputs from both controllers
-                    const u64 kDown_p1 = padGetButtonsDown(&pad_p1);
-                    const u64 kHeld_p1 = padGetButtons(&pad_p1);
-                    const u64 kDown_handheld = padGetButtonsDown(&pad_handheld);
-                    const u64 kHeld_handheld = padGetButtons(&pad_handheld);
-                    
-                    // For joysticks, prioritize handheld if available, otherwise use P1
-                    const HidAnalogStickState leftStick_handheld = padGetStickPos(&pad_handheld, 0);
-                    const HidAnalogStickState rightStick_handheld = padGetStickPos(&pad_handheld, 1);
-                    
-                    // Check if handheld has any stick input (not at center position)
-                    const bool handheldHasInput = (leftStick_handheld.x != 0 || leftStick_handheld.y != 0 || 
-                                                  rightStick_handheld.x != 0 || rightStick_handheld.y != 0);
+                    static u64 padsKeptNs = 0;
+                    if (const u64 now = ult::nowNs(); now - padsKeptNs > 1'000'000'000ULL) {
+                        padsKeptNs = now;
+                        if (pads::keep()) dock::log("controllers: another overlay had set them up its own way, put back");
+                    }
+                    // Combinations: the buttons as printed, all from one person. The window: any controller while the
+                    // overlay has the input, and that same person's while the game has it.
+                    pads::Input combo = controllers.game(tsl::cfg::launchCombo, ult::updateMenuCombos ? tsl::cfg::launchCombo2 : 0);
+                    const pads::Input input = ult::currentForeground.load(std::memory_order_acquire) ? controllers.window() : combo;
+                    if (input.down) ult::hapticsFrom(input.pad);
 
                     // Read touch before acquiring lock (static = BSS, not stack)
                     static HidTouchScreenState newTouchState;
@@ -21097,15 +21078,10 @@ namespace tsl {
                     // Write all shared input state under the mutex
                     {
                         std::lock_guard<std::mutex> lock(shData->dataMutex);
-                        shData->keysDown = kDown_p1 | kDown_handheld;
-                        shData->keysHeld = kHeld_p1 | kHeld_handheld;
-                        if (handheldHasInput) {
-                            shData->joyStickPosLeft  = leftStick_handheld;
-                            shData->joyStickPosRight = rightStick_handheld;
-                        } else {
-                            shData->joyStickPosLeft  = padGetStickPos(&pad_p1, 0);
-                            shData->joyStickPosRight = padGetStickPos(&pad_p1, 1);
-                        }
+                        shData->keysDown = input.down;
+                        shData->keysHeld = input.held;
+                        shData->joyStickPosLeft  = input.left;
+                        shData->joyStickPosRight = input.right;
                         shData->touchState = hasTouchNow ? newTouchState : HidTouchScreenState{ 0 };
                         touchReadNs.store(touchNowNs, std::memory_order_relaxed);
                     }
@@ -21139,6 +21115,8 @@ namespace tsl {
                         notification->dismissFront();
                         shData->keysDown &= ~KEY_MINUS;
                         shData->keysHeld &= ~KEY_MINUS;
+                        combo.down &= ~KEY_MINUS;
+                        combo.held &= ~KEY_MINUS;
                     }
 
                     // KEY_MINUS: hold 3s to toggle notifications
@@ -21175,6 +21153,8 @@ namespace tsl {
                                 }
                                 shData->keysDown &= ~KEY_MINUS;
                                 shData->keysHeld &= ~KEY_MINUS;
+                                combo.down &= ~KEY_MINUS;
+                                combo.held &= ~KEY_MINUS;
                             }
                         } else {
                             minusHoldArmed = false;
@@ -21182,7 +21162,7 @@ namespace tsl {
                     }
 
                     // Check main launch combo first (highest priority)
-                    if (!tsl::overlayAppletMode && !dock::docked() && (((shData->keysHeld & tsl::cfg::launchCombo) == tsl::cfg::launchCombo) && shData->keysDown & tsl::cfg::launchCombo)) {
+                    if (!tsl::overlayAppletMode && !dock::docked() && (((combo.held & tsl::cfg::launchCombo) == tsl::cfg::launchCombo) && combo.down & tsl::cfg::launchCombo)) {
                         markFeedbackSource(false);   // open / close by buttons
                     #if IS_LAUNCHER_DIRECTIVE
                         if (ult::updateMenuCombos) {
@@ -21216,7 +21196,7 @@ namespace tsl {
                         }
                     }
                 #if IS_LAUNCHER_DIRECTIVE
-                    else if (ult::updateMenuCombos && (((shData->keysHeld & tsl::cfg::launchCombo2) == tsl::cfg::launchCombo2) && shData->keysDown & tsl::cfg::launchCombo2)) {
+                    else if (ult::updateMenuCombos && (((combo.held & tsl::cfg::launchCombo2) == tsl::cfg::launchCombo2) && combo.down & tsl::cfg::launchCombo2)) {
                         markFeedbackSource(false);
                         std::swap(tsl::cfg::launchCombo, tsl::cfg::launchCombo2); // Swap the two launch combos
                         ult::setIniFileValue(ult::RYZHAND_CONFIG_INI_PATH, ult::RYZHAND_PROJECT_NAME, ult::KEY_COMBO_STR , ult::TESLA_COMBO_STR);
@@ -21260,17 +21240,17 @@ namespace tsl {
                     }
                 #endif
                     // Check overlay key combos (only when overlay is not open, keys are pressed, and not conflicting with main combos)
-                    else if (!tsl::overlayAppletMode && !dock::docked() && shData->keysDown != 0 && ult::useLaunchCombos) {
-                        if (shData->keysHeld != tsl::cfg::launchCombo) {
+                    else if (!tsl::overlayAppletMode && !dock::docked() && combo.down != 0 && ult::useLaunchCombos) {
+                        if (combo.held != tsl::cfg::launchCombo) {
                             // Lookup both path and optional mode launch args
-                            const auto comboInfo = tsl::hlp::getEntryForKeyCombo(shData->keysHeld);
+                            const auto comboInfo = tsl::hlp::getEntryForKeyCombo(combo.held);
                             const std::string& overlayPath = comboInfo.path;
                             
                     
                     #if IS_LAUNCHER_DIRECTIVE
-                            if (!overlayPath.empty() && (shData->keysHeld) && !ult::runningInterpreter.load(std::memory_order_acquire) && ult::settingsInitialized.load(std::memory_order_acquire) && (armTicksToNs(nowTick) - startNs) >= FAST_SWAP_THRESHOLD_NS) {
+                            if (!overlayPath.empty() && (combo.held) && !ult::runningInterpreter.load(std::memory_order_acquire) && ult::settingsInitialized.load(std::memory_order_acquire) && (armTicksToNs(nowTick) - startNs) >= FAST_SWAP_THRESHOLD_NS) {
                     #else
-                            if (!overlayPath.empty() && (shData->keysHeld) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
+                            if (!overlayPath.empty() && (combo.held) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
                     #endif
 
                                 const std::string& modeArg = comboInfo.launchArg;
@@ -21603,8 +21583,7 @@ namespace tsl {
                             if (R_SUCCEEDED(hidInitialize())) {
                                 // hidExit drops the npad configuration: without it the
                                 // buttons stay silent while touch still works.
-                                hidSetSupportedNpadIdType(id_list, 2);
-                                padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt | HidNpadStyleTag_NpadGc);
+                                pads::configure();
                                 dock::announceHomeActivate();
                             #if IS_OVERLAY_APPLET_DIRECTIVE
                                 hidsysActivateHomeButton();
@@ -21613,11 +21592,9 @@ namespace tsl {
                             #else
                                 hidsysActivateHomeButton();
                             #endif
-                                padInitialize(&pad_p1, HidNpadIdType_No1);
-                                padInitialize(&pad_handheld, HidNpadIdType_Handheld);
+                                controllers.reset();
                                 hidInitializeTouchScreen();
-                                padUpdate(&pad_p1);
-                                padUpdate(&pad_handheld);
+                                controllers.update();
                                 {
                                     std::lock_guard<std::mutex> lock(shData->dataMutex);
                                     shData->keysDown        = 0;
@@ -21797,9 +21774,8 @@ namespace tsl {
         static void backgroundHapticsPoller(void* /*args*/) {
             // Initialize haptics once on thread start — equivalent to the call that
             // lived in backgroundEventPoller before haptics moved to their own thread.
-            // Ensures cachedHandheldStyle/cachedPlayer1Style are valid before the
-            // first rumble trigger arrives. checkAndReinitHaptics() in the loop
-            // handles controller reconnects after this.
+            // checkAndReinitHaptics() in the loop follows the controller of the last
+            // press and reconnects after this.
             ult::initHaptics();
             // Hold rumble: 30 ms beats, one every 250 ms at the start of the hold down to every
             // 55 ms at the end
@@ -21828,7 +21804,10 @@ namespace tsl {
                     beatOn = false;
                 } else {
                     // This rumble's setting: Touch Haptics if it came from touch, else Button Haptics.
-                    const bool allowed = feedbackFromTouch() ? ult::useTouchHaptics : ult::useButtonHaptics;
+                    const bool touched = feedbackFromTouch();
+                    const bool allowed = touched ? ult::useTouchHaptics : ult::useButtonHaptics;
+                    // The screen is touched on the console in the hands: what is attached to it vibrates
+                    if (touched) ult::hapticsFrom(0);
                     if (!allowed) {
                         triggerRumbleClick.store(false, std::memory_order_release);
                         triggerRumbleDoubleClick.store(false, std::memory_order_release);
@@ -21879,14 +21858,14 @@ namespace tsl {
                     // Первая вибрация процесса — в журнал окон: кому ушла и что ответил hid.
                     static bool hapticsLogged = false;
                     if (!hapticsLogged && ryzHapticsState) {
-                        u32 handheld = 0, player1 = 0, sends = 0;
+                        int pad = 0;
+                        u32 style = 0, sends = 0;
                         Result rc = 0;
-                        ryzHapticsState(&handheld, &player1, &sends, &rc);
+                        ryzHapticsState(&pad, &style, &sends, &rc);
                         if (sends != 0) {
                             hapticsLogged = true;
-                            dock::log("haptics: first pulse rc=0x%x, handheld style 0x%x, player 1 style 0x%x (sent as the "
-                                      "system, aruid 0)", static_cast<unsigned>(rc), static_cast<unsigned>(handheld),
-                                      static_cast<unsigned>(player1));
+                            dock::log("haptics: first pulse rc=0x%x, controller %d (0 - the console), style 0x%x (sent as the "
+                                      "system, aruid 0)", static_cast<unsigned>(rc), pad, static_cast<unsigned>(style));
                         }
                     }
                 }

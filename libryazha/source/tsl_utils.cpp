@@ -1071,7 +1071,7 @@ namespace ult {
     std::string API_TOGGLE;
     std::string CLICK;
     std::string TAP;
-    std::string HOLD_FOR_4S;
+    std::string HOLD_FOR_3S;
 
     std::string PACKAGE_INFO;
     std::string _TITLE;

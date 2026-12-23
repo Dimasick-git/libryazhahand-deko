@@ -19,17 +19,19 @@
  ********************************************************************************/
 
 #include "haptics.hpp"
+#include <atomic>
+#include <initializer_list>
 
 namespace ult {
 
     // ===== Internal state =====
-    static HidVibrationDeviceHandle vibHandheldLeft;
-    static HidVibrationDeviceHandle vibHandheldRight;
-    static HidVibrationDeviceHandle vibPlayer1Left;
-    static HidVibrationDeviceHandle vibPlayer1Right;
+    static std::atomic<int> lastPressPad{-1};      // 0 - the console, 1-8 - a player, -1 - nobody yet
 
-    static u32 cachedHandheldStyle = 0;
-    static u32 cachedPlayer1Style  = 0;
+    // The controller that vibrates now
+    static int vibPad = 0;
+    static u32 vibStyle = 0;
+    static s32 vibCount = 0;                       // a single Joy-Con has one device, other controllers have two
+    static HidVibrationDeviceHandle vibHandles[2];
 
     // ===== Constants =====
     static constexpr u64 RUMBLE_DURATION_NS = 30'000'000ULL;
@@ -54,10 +56,26 @@ namespace ult {
 
     // ===== Internal helpers =====
 
+    static HidNpadIdType padId(int pad) {
+        return pad ? static_cast<HidNpadIdType>(HidNpadIdType_No1 + pad - 1) : HidNpadIdType_Handheld;
+    }
+
+    // Without System and SystemExt: those come with any controller
+    static u32 padStyle(int pad) { return hidGetNpadStyleSet(padId(pad)) & 0xFFFF; }
+
+    // The controller of the last press. Before the first one, or when it is gone: player 1, the console, anyone.
+    static int choosePad(u32& style) {
+        const int last = lastPressPad.load(std::memory_order_acquire);
+        if (last >= 0 && (style = padStyle(last))) return last;
+        for (const int pad : { 1, 0, 2, 3, 4, 5, 6, 7, 8 })
+            if ((style = padStyle(pad))) return pad;
+        return 0;
+    }
+
     // Returns the appropriate preset based on the current controller mode.
     // Handheld mode uses handheldHapticsPreset; all others use defaultHapticsPreset.
     [[gnu::noinline]] static inline const HidVibrationValue& getHapticsPreset() {
-        return cachedHandheldStyle ? handheldHapticsPreset : defaultHapticsPreset;
+        return vibPad == 0 ? handheldHapticsPreset : defaultHapticsPreset;
     }
 
     static u32 vibrationSends = 0;
@@ -82,18 +100,10 @@ namespace ult {
     }
 
     static inline void sendVibration(const HidVibrationValue* value) {
-        if (cachedPlayer1Style) {
-            const HidVibrationDeviceHandle handles[2] = { vibPlayer1Left, vibPlayer1Right };
-            const HidVibrationValue values[2] = { *value, *value };
-            lastVibrationRc = sendVibrationValuesAsSystem(handles, values, 2);
-            ++vibrationSends;
-        }
-        else if (cachedHandheldStyle) {
-            const HidVibrationDeviceHandle handles[2] = { vibHandheldLeft, vibHandheldRight };
-            const HidVibrationValue values[2] = { *value, *value };
-            lastVibrationRc = sendVibrationValuesAsSystem(handles, values, 2);
-            ++vibrationSends;
-        }
+        if (!vibCount) return;
+        const HidVibrationValue values[2] = { *value, *value };
+        lastVibrationRc = sendVibrationValuesAsSystem(vibHandles, values, vibCount);
+        ++vibrationSends;
     }
 
     static inline void sendVibration2x(const HidVibrationValue* value) {
@@ -103,49 +113,25 @@ namespace ult {
 
     // ===== Public API =====
     void initHaptics() {
-        const u32 handheldStyle = hidGetNpadStyleSet(HidNpadIdType_Handheld);
-        const u32 player1Style  = hidGetNpadStyleSet(HidNpadIdType_No1);
-
-        vibHandheldLeft = vibHandheldRight = vibPlayer1Left = vibPlayer1Right =
-            (HidVibrationDeviceHandle)0;
-
-        static HidVibrationDeviceHandle tmp[2];
-
-        if (handheldStyle) {
-            hidInitializeVibrationDevices(tmp, 2, HidNpadIdType_Handheld,
-                                          (HidNpadStyleTag)handheldStyle);
-            vibHandheldLeft  = tmp[0];
-            vibHandheldRight = tmp[1];
-        }
-        if (player1Style) {
-            hidInitializeVibrationDevices(tmp, 2, HidNpadIdType_No1,
-                                          (HidNpadStyleTag)player1Style);
-            vibPlayer1Left  = tmp[0];
-            vibPlayer1Right = tmp[1];
-        }
-
-        cachedHandheldStyle = handheldStyle;
-        cachedPlayer1Style  = player1Style;
+        vibPad = choosePad(vibStyle);
+        vibCount = 0;
+        if (!vibStyle) return;
+        const s32 count = vibStyle & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight) ? 1 : 2;
+        if (R_SUCCEEDED(hidInitializeVibrationDevices(vibHandles, count, padId(vibPad), static_cast<HidNpadStyleTag>(vibStyle))))
+            vibCount = count;
     }
+
+    void hapticsFrom(int pad) { lastPressPad.store(pad, std::memory_order_release); }
 
     void deinitHaptics() {
         sendVibration(&vibrationStop);
     }
 
     void checkAndReinitHaptics() {
-        static u32 lastHandheldStyle = 0;
-        static u32 lastPlayer1Style  = 0;
-
-        const u32 currentHandheldStyle = hidGetNpadStyleSet(HidNpadIdType_Handheld);
-        const u32 currentPlayer1Style  = hidGetNpadStyleSet(HidNpadIdType_No1);
-
-        if ((currentHandheldStyle != lastHandheldStyle) || (currentPlayer1Style != lastPlayer1Style))
-            initHaptics();
-
-        lastHandheldStyle   = currentHandheldStyle;
-        lastPlayer1Style    = currentPlayer1Style;
-        cachedHandheldStyle = currentHandheldStyle;
-        cachedPlayer1Style  = currentPlayer1Style;
+        u32 style = 0;
+        if (choosePad(style) == vibPad && style == vibStyle) return;
+        sendVibration(&vibrationStop);             // a hold beat may still be playing on the previous one
+        initHaptics();
     }
 
     // No controller known when a rumble is due: query again, briefly. Right after an overlay
@@ -154,7 +140,7 @@ namespace ult {
     // the sound still plays. Waits at most ~50 ms and only in that case; this runs on the
     // haptics thread, so blocking is fine.
     static void ensureVibrationDevices() {
-        for (u32 i = 0; !cachedHandheldStyle && !cachedPlayer1Style && i < 10; ++i) {
+        for (u32 i = 0; !vibStyle && i < 10; ++i) {
             if (i) svcSleepThread(5'000'000ULL);
             initHaptics();
         }
@@ -200,10 +186,10 @@ namespace ult {
     }
 }
 
-// Для журнала окон (tesla.hpp, слабая ссылка): стили контроллеров, сколько вибраций ушло, ответ hid на последнюю.
-extern "C" void ryzHapticsState(u32* handheldStyle, u32* player1Style, u32* sends, Result* lastRc) {
-    *handheldStyle = ult::cachedHandheldStyle;
-    *player1Style  = ult::cachedPlayer1Style;
-    *sends         = ult::vibrationSends;
-    *lastRc        = ult::lastVibrationRc;
+// Для журнала окон (tesla.hpp, слабая ссылка): какой контроллер вибрирует, сколько вибраций ушло, ответ hid на последнюю.
+extern "C" void ryzHapticsState(int* pad, u32* style, u32* sends, Result* lastRc) {
+    *pad    = ult::vibPad;
+    *style  = ult::vibStyle;
+    *sends  = ult::vibrationSends;
+    *lastRc = ult::lastVibrationRc;
 }

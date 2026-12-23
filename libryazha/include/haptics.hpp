@@ -26,6 +26,10 @@ namespace ult {
     void deinitHaptics();
     void checkAndReinitHaptics();
 
+    // The controller of the last press is the one that vibrates, as in the HOME menu: 0 - the console in handheld mode,
+    // 1-8 - a player. Any thread.
+    void hapticsFrom(int pad);
+
     // Blocking rumble patterns — safe to call from a dedicated haptics thread.
     // Both functions return only after the full haptic sequence has completed.
     void rumbleClickStandalone();

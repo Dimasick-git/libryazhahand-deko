@@ -554,7 +554,7 @@ namespace ult {
     extern std::string API_TOGGLE;
     extern std::string CLICK;
     extern std::string TAP;
-    extern std::string HOLD_FOR_4S;
+    extern std::string HOLD_FOR_3S;
 
     extern std::string PACKAGE_INFO;
     extern std::string _TITLE;
