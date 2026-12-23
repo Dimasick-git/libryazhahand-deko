@@ -402,11 +402,8 @@ namespace ult {
     extern std::string WALLPAPER_OVERVIEW_DESC;
     extern std::string WIDGET_OVERVIEW_DESC;
     extern std::string FEATURES_OVERVIEW_DESC;
-    extern std::string INTERFACE_OVERVIEW_DESC;
     extern std::string UPDATES_OVERVIEW_DESC;
     extern std::string DEVICE_OVERVIEW_DESC;
-    extern std::string INPUT;      // libryazhahand#16: Input settings category
-    extern std::string HOLD_TIME;  // libryazhahand#16: long-press duration label
 
     extern std::string WIDGET;
     extern std::string WIDGET_ITEMS;
@@ -421,7 +418,6 @@ namespace ult {
     extern std::string DYNAMIC_TEMPS;
     extern std::string CENTER_ALIGNMENT;
     extern std::string EXTENDED_BACKDROP;
-    extern std::string MISCELLANEOUS;
 
     extern std::string INPUT_SETTINGS;
     extern std::string LAUNCH_COMBOS;
@@ -578,14 +574,12 @@ namespace ult {
     // SWIPE_TO_OPEN/THEME_SETTINGS/DYNAMIC_LOGO/SELECTION_*/PACKAGE_TITLES
     // объявлены выше в upstream-блоке (v2.4.5) -- здесь только форк-строки.
     extern std::string LIBRYZHAND_TITLES;
-    extern std::string LIBRYZHAND_VERSIONS;
     extern std::string GLASS_BLUR;
 
     // Строки TXT-читалки и настроек меню, которых нет в апстриме.
     extern std::string TXT_READER;
     extern std::string NO_TXT_FILES_FOUND;
     extern std::string TEXT_COLOR;
-    extern std::string TEXT_COLOR_PICKER_HINT;
     extern std::string UPDATE_LANGUAGES;
     extern std::string EXTERNAL_NOTIFICATIONS;
     extern std::string STAIRCASE_EFFECT;
@@ -594,7 +588,36 @@ namespace ult {
     extern std::string SOUND_ENTER;
     extern std::string SOUND_EXIT;
     extern std::string SOUND_WALL;
-    extern std::string USERGUIDE_OFFSET;
+    extern std::string NETWORK;
+    extern std::string NOTIFICATIONS_OVERVIEW_DESC;
+    extern std::string NOTIFY_KINDS;
+    extern std::string NOTIFY_INFO;
+    extern std::string NOTIFY_SUCCESS;
+    extern std::string NOTIFY_WARNING;
+    extern std::string NOTIFY_ERROR;
+    extern std::string NOTIFY_DURATION;
+    extern std::string CLEAR_QUEUE;
+    extern std::string AUTO;
+    extern std::string SEC_ABBR;
+    extern std::string SOUND_SETTINGS;
+    extern std::string HOME_LIGHT;
+    extern std::string LED_SOLID;
+    extern std::string LED_PULSE;
+    extern std::string LED_FADE;
+    extern std::string LED_ON_PRESS;
+    extern std::string CHECK_UPDATES;
+    extern std::string UP_TO_DATE;
+    extern std::string NOT_CHECKED;
+    extern std::string NO_INTERNET;
+    extern std::string GITHUB_NO_ANSWER;
+    extern std::string NO_SOUND_PACKS;
+    extern std::string FILE_IS_EMPTY;
+    extern std::string SAMPLE_TEXT;
+    extern std::string ON_HOME_MENU;
+    extern std::string HOME_TILES_FULL;
+    extern std::string HOME_TILE_FAILED;
+    extern std::string TXT_READER_HINT;
+    extern std::string NO_UPDATES;
 
     extern std::string RYZHAND_HAS_STARTED;
     extern std::string RYZHAND_HAS_RESTARTED;
@@ -869,14 +892,14 @@ namespace ult {
     
     
     // Widget settings
-    extern bool hideClock, hideBattery, hidePCBTemp, hideSOCTemp, dynamicWidgetColors, dynamicWidgetBorder;
+    extern bool hideClock, hideNetwork, hideBattery, hidePCBTemp, hideSOCTemp, dynamicWidgetColors, dynamicWidgetBorder;
     extern bool hideWidgetBackdrop, hideWidgetBorder, centerWidgetAlignment, extendedWidgetBackdrop;
 
     #if IS_LAUNCHER_DIRECTIVE
     void reinitializeWidgetVars();
     #endif
     
-    extern bool cleanVersionLabels, hideOverlayVersions, hidePackageVersions, useLibryazhahandTitles, useLibryazhahandVersions, usePackageTitles, usePackageVersions, useInPackageTitles;
+    extern bool cleanVersionLabels, hideOverlayVersions, hidePackageVersions, useLibryazhahandTitles, usePackageTitles, useInPackageTitles;
     
 
 

@@ -40,6 +40,7 @@
 
 #pragma once
 #include "gui_stack.hpp"
+#include "notification_kind.hpp"
 #include "status_icons.hpp"
 
 #pragma GCC diagnostic push
@@ -7276,7 +7277,9 @@ namespace tsl {
                 static status::State statusRow;
                 static time_t lastStatusUpdate = 0;
                 
-                const bool showAnyWidget = !(ult::hideBattery && ult::hidePCBTemp && ult::hideSOCTemp && ult::hideClock);
+                const bool firstRowEmpty = ult::hideClock && ult::hideNetwork;
+                const bool secondRowEmpty = ult::hideBattery && ult::hidePCBTemp && ult::hideSOCTemp;
+                const bool showAnyWidget = !(firstRowEmpty && secondRowEmpty);
                 static constexpr size_t xStart = 247-2;
 
                 // Draw backdrop if showing any widget
@@ -7324,7 +7327,7 @@ namespace tsl {
                 const time_t currentTime = time(nullptr);
 
                 // Network and charge every 2 seconds, like HOME
-                if (currentTime - lastStatusUpdate >= 2 && !(ult::hideClock && ult::hideBattery)) {
+                if (currentTime - lastStatusUpdate >= 2 && !(ult::hideNetwork && ult::hideBattery)) {
                     status::poll(statusRow);
                     lastStatusUpdate = currentTime;
                 }
@@ -7348,8 +7351,7 @@ namespace tsl {
                     lastSensorUpdate = currentTime;
                 }
 
-                const bool secondRowEmpty = ult::hideBattery && ult::hidePCBTemp && ult::hideSOCTemp;
-                s32 baseline = (secondRowEmpty || ult::hideClock) ? 56 : 45;
+                s32 baseline = (secondRowEmpty || firstRowEmpty) ? 56 : 45;
                 const Color rowColor = a(clockColor);
 
                 // The wide backdrop runs past the edge of the screen, so its visible middle is further right.
@@ -7359,8 +7361,8 @@ namespace tsl {
                     return ult::centerWidgetAlignment ? middle - width / 2 : end - width;
                 };
 
-                if (!ult::hideClock) {
-                    if (currentTime != lastTimeUpdate || ult::languageWasChanged.load(std::memory_order_acquire)) {
+                if (!firstRowEmpty) {
+                    if (!ult::hideClock && (currentTime != lastTimeUpdate || ult::languageWasChanged.load(std::memory_order_acquire))) {
                         struct tm tmNow;
                         time_t epoch = currentTime;
                         if (!ult::consoleCalendar(epoch, tmNow)) ult::localTime(currentTime, &tmNow);
@@ -7369,10 +7371,11 @@ namespace tsl {
                         lastTimeUpdate = currentTime;
                     }
 
-                    const s32 networkOffset = getTextDimensions(timeStr, false, 20).first + 9;
-                    const s32 x = rowStart(networkOffset + statusNetworkWidth(statusRow, 16));
-                    drawString(timeStr, false, x, baseline, 20, rowColor);
-                    drawStatusNetwork(statusRow, x + networkOffset, baseline - 16, 16, rowColor);
+                    const s32 clockWidth = ult::hideClock ? 0 : getTextDimensions(timeStr, false, 20).first;
+                    const s32 networkOffset = clockWidth + (ult::hideClock ? 0 : 9);
+                    const s32 x = rowStart(ult::hideNetwork ? clockWidth : networkOffset + statusNetworkWidth(statusRow, 16));
+                    if (!ult::hideClock) drawString(timeStr, false, x, baseline, 20, rowColor);
+                    if (!ult::hideNetwork) drawStatusNetwork(statusRow, x + networkOffset, baseline - 16, 16, rowColor);
                     baseline += 22;
                 }
 
@@ -8570,6 +8573,36 @@ namespace tsl {
             renderer->drawRect(0, 0, 1, 720, renderer->a(edgeSeparatorColor));
     }
 
+    // The footer row's text size and the space after each button. Usually 23 and GAP_1; when three buttons don't fit
+    // the panel (long page names: "Инструменты", "Einstellungen"), the spaces shrink first, then the letters.
+    struct FooterFit {
+        u32   size = 23;
+        float gap  = 0.0f;
+    };
+
+    [[gnu::noinline]] inline FooterFit fitFooter(gfx::Renderer* renderer, const std::string& backLabel,
+                                                 const std::string& selectLabel, const std::string& nextLabel) {
+        static constexpr float kButtonStartX = 30.0f, kRightMargin = 14.0f, kMinGap = 14.0f;
+        const auto width = [renderer](const std::string& text, u32 size) {
+            return text.empty() ? 0.0f : static_cast<float>(renderer->getTextDimensions(text, false, size).first);
+        };
+        FooterFit fit;
+        fit.gap = width(ult::GAP_1, fit.size);
+        if (nextLabel.empty()) return fit;
+
+        const float gaps = selectLabel.empty() ? 1.0f : 2.0f;
+        const float room = static_cast<float>(cfg::FramebufferWidth) - kButtonStartX - kRightMargin;
+        const auto labels = [&](u32 size) { return width(backLabel, size) + width(selectLabel, size) + width(nextLabel, size); };
+        float text = labels(fit.size);
+        if (text + gaps * fit.gap <= room) return fit;
+        if (text + gaps * kMinGap > room) {
+            fit.size = static_cast<u32>(std::max(14.0f, static_cast<float>(fit.size) * (room - gaps * kMinGap) / text));
+            text = labels(fit.size);
+        }
+        fit.gap = std::max(kMinGap, std::min((room - text) / gaps, fit.gap));
+        return fit;
+    }
+
     // Measures the footer button widths, updates the three shared atomics, and
     // draws the Back/Select touch-highlight rectangles. Used by OverlayFrame and
     // both HeaderOverlayFrame variants; the IS_LAUNCHER variant passes its own
@@ -8584,12 +8617,14 @@ namespace tsl {
             gfx::Renderer*     renderer,
             const std::string& backLabel,
             const std::string& selectLabel,
-            bool               noClickableItems) {
+            bool               noClickableItems,
+            const FooterFit*   fit = nullptr) {
         static constexpr float kButtonStartX = 30.0f;
-        const float gapWidth  = renderer->getTextDimensions(ult::GAP_1, false, 23).first;
+        const u32   size      = fit ? fit->size : 23;
+        const float gapWidth  = fit ? fit->gap  : renderer->getTextDimensions(ult::GAP_1, false, 23).first;
         const float halfGap   = gapWidth * 0.5f;
-        const float backW     = renderer->getTextDimensions(backLabel,   false, 23).first + gapWidth;
-        const float selW      = renderer->getTextDimensions(selectLabel, false, 23).first + gapWidth;
+        const float backW     = renderer->getTextDimensions(backLabel,   false, size).first + gapWidth;
+        const float selW      = renderer->getTextDimensions(selectLabel, false, size).first + gapWidth;
         updateAtomicFloat(ult::halfGap,    halfGap);
         updateAtomicFloat(ult::backWidth,  backW);
         updateAtomicFloat(ult::selectWidth, selW);
@@ -9732,30 +9767,11 @@ namespace tsl {
             
                 if (ult::useBottomLine) renderer->drawRect(15, tsl::cfg::FramebufferHeight - 73, tsl::cfg::FramebufferWidth - 30, 1, a(bottomSeparatorColor));
             
-            #if IS_LAUNCHER_DIRECTIVE
-                updateFooterButtonWidths(renderer,
-                    (!interpreterIsRunningNow ? "\uE0E1" + ult::GAP_2 + ult::BACK : "\uE0E2" + ult::GAP_2 + ult::HIDE),
-                    "\uE0E0" + ult::GAP_2 + (!interpreterIsRunningNow ? ult::OK     : ult::CANCEL),
-                    m_noClickableItems);
-            #else
-                updateFooterButtonWidths(renderer,
-                    "\uE0E1" + ult::GAP_2 + ult::BACK,
-                    "\uE0E0" + ult::GAP_2 + ult::OK,
-                    m_noClickableItems);
-            #endif
-                const float _halfGap   = ult::halfGap.load(std::memory_order_acquire);
-                const float _backWidth = ult::backWidth.load(std::memory_order_acquire);
-                const float _selectWidth = ult::selectWidth.load(std::memory_order_acquire);
-                const float gapWidth = _halfGap * 2.0f;
-                static constexpr float buttonStartX = 30;
-                const float buttonY = static_cast<float>(cfg::FramebufferHeight - 73 + 1);
-                
                 // Translate custom page-left/page-right names (arbitrary overlay/package-supplied
                 // text, e.g. "Tools" or "Test") individually, up front. These get folded into the
-                // composed footer strings below ("currentBottomLine"); once concatenated with
-                // icons/gaps into one big string, that composite can never match a translation
-                // cache entry as a whole, so the lookup has to happen here, on each raw piece,
-                // before it's merged in. Only hit the cache when there's something to translate.
+                // footer labels below; once joined with an icon and a gap, a label can never match a
+                // translation cache entry as a whole, so the lookup has to happen here, on each raw
+                // piece. Only hit the cache when there's something to translate.
                 std::string translatedPageLeftName = m_pageLeftName;
                 std::string translatedPageRightName = m_pageRightName;
                 if (!m_pageLeftName.empty() || !m_pageRightName.empty()) {
@@ -9772,80 +9788,61 @@ namespace tsl {
                     }
                 }
 
+                // The buttons of the row, left to right: Back, OK, the other page
             #if IS_LAUNCHER_DIRECTIVE
+                const std::string backLabel   = interpreterIsRunningNow ? "\uE0E2" + ult::GAP_2 + ult::HIDE   : "\uE0E1" + ult::GAP_2 + ult::BACK;
+                const std::string selectLabel = interpreterIsRunningNow ? "\uE0E5" + ult::GAP_2 + ult::CANCEL : "\uE0E0" + ult::GAP_2 + ult::OK;
+                const bool hasSelect = interpreterIsRunningNow || !m_noClickableItems;
+                std::string nextLabel;
+                if (!interpreterIsRunningNow) {
+                    const bool onPackages = (m_menuMode == ult::PACKAGES_STR);
+                    if (onPackages || m_menuMode == ult::OVERLAYS_STR)
+                        nextLabel = (onPackages != ult::usePageSwap ? "\uE0ED" : "\uE0EE") + ult::GAP_2 + (onPackages ? ult::OVERLAYS_ABBR : ult::PACKAGES);
+                    else if (!translatedPageLeftName.empty())  nextLabel = "\uE0ED" + ult::GAP_2 + translatedPageLeftName;
+                    else if (!translatedPageRightName.empty()) nextLabel = "\uE0EE" + ult::GAP_2 + translatedPageRightName;
+                }
                 const bool hasNextPage = !interpreterIsRunningNow &&
                     ((ult::inMainMenu.load(std::memory_order_acquire) &&
                       ((m_menuMode == ult::OVERLAYS_STR) || (m_menuMode == ult::PACKAGES_STR))) ||
                      !translatedPageLeftName.empty() || !translatedPageRightName.empty());
+                const bool hasOkButton = hasSelect && !interpreterIsRunningNow;
+            #else
+                const std::string backLabel   = "\uE0E1" + ult::GAP_2 + ult::BACK;
+                const std::string selectLabel = "\uE0E0" + ult::GAP_2 + ult::OK;
+                const bool hasSelect = !m_noClickableItems;
+                const std::string nextLabel = !translatedPageLeftName.empty()  ? "\uE0ED" + ult::GAP_2 + translatedPageLeftName
+                                            : !translatedPageRightName.empty() ? "\uE0EE" + ult::GAP_2 + translatedPageRightName : std::string();
+                const bool hasNextPage = !nextLabel.empty();
+                const bool hasOkButton = hasSelect;
+            #endif
+
+                static constexpr float buttonStartX = 30;
+                const FooterFit fit = fitFooter(renderer, backLabel, hasSelect ? selectLabel : std::string(), nextLabel);
+                updateFooterButtonWidths(renderer, backLabel, selectLabel, m_noClickableItems, &fit);
+                const float selectX = buttonStartX + ult::backWidth.load(std::memory_order_acquire);
+                const float nextX   = selectX + (hasSelect ? ult::selectWidth.load(std::memory_order_acquire) : 0.0f);
+
                 if (hasNextPage != ult::hasNextPageButton.load(std::memory_order_acquire))
                     ult::hasNextPageButton.store(hasNextPage, std::memory_order_release);
                 if (hasNextPage) {
-                    const float _nextPageWidth = renderer->getTextDimensions(
-                        !translatedPageLeftName.empty()  ? ("\uE0ED" + ult::GAP_2 + translatedPageLeftName) :
-                        !translatedPageRightName.empty() ? ("\uE0EE" + ult::GAP_2 + translatedPageRightName) :
-                        (ult::inMainMenu.load(std::memory_order_acquire) ?
-                            (((m_menuMode == "packages") ? (ult::usePageSwap ? "\uE0EE" : "\uE0ED") :
-                                                           (ult::usePageSwap ? "\uE0ED" : "\uE0EE")) +
-                             ult::GAP_2 + (ult::inOverlaysPage.load(std::memory_order_acquire) ? ult::PACKAGES : ult::OVERLAYS_ABBR)) : ""),
-                        false, 23).first + gapWidth;
+                    const float _nextPageWidth = renderer->getTextDimensions(nextLabel, false, fit.size).first + fit.gap;
                     updateAtomicFloat(ult::nextPageWidth, _nextPageWidth);
-                    if (ult::touchingNextPage.load(std::memory_order_acquire)) {
-                        float nextX = buttonStartX+2 - _halfGap + _backWidth + 1;
-                        if (!m_noClickableItems) nextX += _selectWidth;
-                        renderer->drawRoundedRect(nextX, buttonY, _nextPageWidth-2, 73.0f, 12.0f, a(clickColor));
-                    }
+                    if (ult::touchingNextPage.load(std::memory_order_acquire))
+                        renderer->drawRoundedRect(nextX + 3 - fit.gap * 0.5f, static_cast<float>(cfg::FramebufferHeight - 73 + 1),
+                                                  _nextPageWidth - 2, 73.0f, 12.0f, a(clickColor));
                 }
-            #else
-                const bool hasNextPage = !translatedPageLeftName.empty() || !translatedPageRightName.empty();
-                if (hasNextPage != ult::hasNextPageButton.load(std::memory_order_acquire))
-                    ult::hasNextPageButton.store(hasNextPage, std::memory_order_release);
-                if (hasNextPage) {
-                    const float _nextPageWidth = renderer->getTextDimensions(
-                        !translatedPageLeftName.empty() ? ("\uE0ED" + ult::GAP_2 + translatedPageLeftName)
-                                                : ("\uE0EE" + ult::GAP_2 + translatedPageRightName),
-                        false, 23).first + gapWidth;
-                    updateAtomicFloat(ult::nextPageWidth, _nextPageWidth);
-                    if (ult::touchingNextPage.load(std::memory_order_acquire)) {
-                        float nextX = buttonStartX+2 - _halfGap + _backWidth + 1;
-                        if (!m_noClickableItems) nextX += _selectWidth;
-                        renderer->drawRoundedRect(nextX, buttonY, _nextPageWidth-2, 73.0f, 12.0f, a(clickColor));
-                    }
-                } else {
-                    ult::nextPageWidth.store(0.0f, std::memory_order_release);
-                }
+            #if !IS_LAUNCHER_DIRECTIVE
+                else ult::nextPageWidth.store(0.0f, std::memory_order_release);
             #endif
-    
-            #if IS_LAUNCHER_DIRECTIVE
-                const std::string currentBottomLine =
-                    (interpreterIsRunningNow ? "\uE0E2" + ult::GAP_2 + ult::HIDE : "\uE0E1" + ult::GAP_2 + ult::BACK) + ult::GAP_1 +
-                    (!m_noClickableItems && !interpreterIsRunningNow ? "\uE0E0" + ult::GAP_2 + ult::OK + ult::GAP_1 : "") +
-                    (interpreterIsRunningNow ? "\uE0E5" + ult::GAP_2 + ult::CANCEL + ult::GAP_1 : "") +
-                    (!interpreterIsRunningNow
-                        ? (!ult::usePageSwap
-                            ? ((m_menuMode == "packages") ? "\uE0ED" + ult::GAP_2 + ult::OVERLAYS_ABBR
-                               : (m_menuMode == "overlays") ? "\uE0EE" + ult::GAP_2 + ult::PACKAGES : "")
-                            : ((m_menuMode == "packages") ? "\uE0EE" + ult::GAP_2 + ult::OVERLAYS_ABBR
-                               : (m_menuMode == "overlays") ? "\uE0ED" + ult::GAP_2 + ult::PACKAGES : ""))
-                        : "") +
-                    (!interpreterIsRunningNow && !translatedPageLeftName.empty()  ? "\uE0ED" + ult::GAP_2 + translatedPageLeftName  :
-                     !interpreterIsRunningNow && !translatedPageRightName.empty() ? "\uE0EE" + ult::GAP_2 + translatedPageRightName : "");
-                const bool _hasOkBtn = !m_noClickableItems && !interpreterIsRunningNow;
-            #else
-                const std::string currentBottomLine =
-                    "\uE0E1" + ult::GAP_2 + ult::BACK + ult::GAP_1 +
-                    (!m_noClickableItems ? "\uE0E0" + ult::GAP_2 + ult::OK + ult::GAP_1 : "") +
-                    (!translatedPageLeftName.empty()  ? "\uE0ED" + ult::GAP_2 + translatedPageLeftName  :
-                     !translatedPageRightName.empty() ? "\uE0EE" + ult::GAP_2 + translatedPageRightName : "");
-                const bool _hasOkBtn = !m_noClickableItems;
-            #endif
-    
-                renderer->drawStringWithColoredSections(currentBottomLine, false, tsl::s_footerSpecialChars,
-                                                        buttonStartX, 693, 23, bottomTextColor, buttonColor);
-                if (_hasOkBtn && !selectIsUsingFocusedColor) {
-                    static const std::string okOverdraw = "\uE0E0" + ult::GAP_2 + ult::OK + ult::GAP_1;
-                    renderer->drawStringWithColoredSections(okOverdraw, false, tsl::s_footerSpecialChars,
-                                                            buttonStartX + _backWidth, 693, 23, unfocusedColor, unfocusedColor);
-                }
+
+                // Each label stands where its touch zone is
+                const auto drawLabel = [&](const std::string& label, float x, const Color& color, const Color& iconColor) {
+                    renderer->drawStringWithColoredSections(label, false, tsl::s_footerSpecialChars, static_cast<s32>(x), 693, fit.size, color, iconColor);
+                };
+                drawLabel(backLabel, buttonStartX, bottomTextColor, buttonColor);
+                if (hasSelect) drawLabel(selectLabel, selectX, bottomTextColor, buttonColor);
+                if (!nextLabel.empty()) drawLabel(nextLabel, nextX, bottomTextColor, buttonColor);
+                if (hasOkButton && !selectIsUsingFocusedColor) drawLabel(selectLabel, selectX, unfocusedColor, unfocusedColor);
     
             #if USING_FPS_INDICATOR_DIRECTIVE
                 {
@@ -16906,6 +16903,13 @@ namespace tsl {
     // Max notifications cap (max value of 4 on limited memory, 8 otherwise)
     extern int maxNotifications;
 
+    extern bool notificationKindShown[4];     // notify_info, notify_success, notify_warning, notify_error
+    extern u32  notificationDurationMs;       // notification_duration: 0 = the time each message comes with
+
+    inline bool notificationKindEnabled(NotificationKind kind) {
+        return kind > NotificationKind::Error || notificationKindShown[static_cast<u8>(kind)];
+    }
+
     class NotificationPrompt {
     public:
         NotificationPrompt()
@@ -16980,10 +16984,22 @@ namespace tsl {
                   bool immediately = false, bool resume = false, bool showTime = true,
                   std::string_view alignment = {},
                   std::string_view splitType = {},
-                  std::string_view timestamp = {}) {
+                  std::string_view timestamp = {},
+                  NotificationKind kind = NotificationKind::Auto) {
 
             if (msg.empty()) return;
             if (isStale()) return;
+
+            // Kinds turned off in Settings > Notifications aren't shown (before translation: the
+            // words are looked up in the text as it was sent)
+            if (kind == NotificationKind::Auto) kind = detectNotificationKind(title, msg);
+            if (!notificationKindEnabled(kind)) {
+                if (!fileName.empty()) remove((ult::NOTIFICATIONS_PATH + fileName).c_str());
+                return;
+            }
+            // The chosen time, except for a message that stays until it is dismissed (0). Resumed
+            // ones come with it already applied (they fade one after another).
+            if (notificationDurationMs && durationMs && !resume) durationMs = notificationDurationMs;
 
             NotifEntry data;
             data.text         = msg;
@@ -17077,8 +17093,14 @@ namespace tsl {
                      bool showTime = true,
                      const std::string& fileName = {},
                      std::string_view alignment = {},
-                     std::string_view splitType = {}) {
-            show(msg, fontSize, 0u, fileName, title, durationMs, true, false, showTime, alignment, splitType);
+                     std::string_view splitType = {},
+                     NotificationKind kind = NotificationKind::Auto) {
+            show(msg, fontSize, 0u, fileName, title, durationMs, true, false, showTime, alignment, splitType, {}, kind);
+        }
+
+        // showNow with a kind and everything else by default
+        void showNow(NotificationKind kind, const std::string& msg, size_t fontSize = 26) {
+            showNow(msg, fontSize, {}, 2500, true, {}, {}, {}, kind);
         }
 
         [[nodiscard]] bool hasActiveFile(std::string_view fname) const;
@@ -20824,6 +20846,7 @@ namespace tsl {
                                             std::string alignment;
                                             std::string splitTypeStr; // "char"/"word" explicit, empty = auto
                                             char timestamp[10] = {}; 
+                                            NotificationKind kind = NotificationKind::Auto;
                                         };
                                         static NotifData topSlots[NotificationPrompt::MAX_VISIBLE];
                                         static int topCount = 0;
@@ -20893,17 +20916,30 @@ namespace tsl {
                                                 continue;
 
                                             const cJSON* priorityObj = cJSON_GetObjectItemCaseSensitive(cr, "priority");
+                                            const cJSON* titleObj    = cJSON_GetObjectItemCaseSensitive(cr, "title");
+                                            const cJSON* typeObj     = cJSON_GetObjectItemCaseSensitive(cr, "type");
 
                                             NotifData nd;
                                             nd.priority = cJSON_IsNumber(priorityObj) ? (int)priorityObj->valuedouble : 20;
                                             nd.mtime    = mtime;
+
+                                            // A kind that is turned off goes the way of a muted app: its file is deleted
+                                            if (cJSON_IsString(typeObj) && typeObj->valuestring)
+                                                nd.kind = notificationKindFromName(typeObj->valuestring);
+                                            if (nd.kind == NotificationKind::Auto)
+                                                nd.kind = detectNotificationKind(
+                                                    (cJSON_IsString(titleObj) && titleObj->valuestring) ? titleObj->valuestring : "",
+                                                    textObj->valuestring);
+                                            if (!notificationKindEnabled(nd.kind)) {
+                                                remove(fullPath.c_str());
+                                                continue;
+                                            }
 
                                             // Prune before copying strings — skip heap allocs for non-qualifiers.
                                             if (topCount == slotsWanted) {
                                                 if (!isBetter(nd, topSlots[topCount - 1])) continue;
                                             }
 
-                                            const cJSON* titleObj    = cJSON_GetObjectItemCaseSensitive(cr, "title");
                                             const cJSON* fontSizeObj = cJSON_GetObjectItemCaseSensitive(cr, "font_size");
                                             const cJSON* durationObj = cJSON_GetObjectItemCaseSensitive(cr, "duration");
                                             const cJSON* showTimeObj = cJSON_GetObjectItemCaseSensitive(cr, "show_time");
@@ -20952,7 +20988,8 @@ namespace tsl {
                                                 const NotifData& nd = topSlots[i];
                                                 // Resume: stagger expiry so earlier slots fade first.
                                                 // Slot 0 of N loses (N-1) seconds, slot 1 loses (N-2), …, last loses 0.
-                                                const int baseDuration = nd.duration > 0 ? nd.duration : 4000;
+                                                const int baseDuration = notificationDurationMs ? static_cast<int>(notificationDurationMs)
+                                                                       : nd.duration > 0 ? nd.duration : 4000;
                                                 const u32 duration = nd.duration == -1 ? 0u
                                                     : (firstPoll && topCount > 1)
                                                         ? static_cast<u32>(std::max(500, baseDuration - (topCount - 1 - i) * 200))
@@ -20962,7 +20999,8 @@ namespace tsl {
                                                                    false, firstPoll, nd.showTime,
                                                                    nd.alignment,
                                                                    nd.splitTypeStr,
-                                                                   nd.timestamp);
+                                                                   nd.timestamp,
+                                                                   nd.kind);
                                             }
                                         }
 
@@ -21127,11 +21165,13 @@ namespace tsl {
                                             std::fclose(f);
                                     }
                                     if (notification)
-                                        notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_ENABLED, 22, 0);
+                                        notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_ENABLED, 22, 0, {}, {}, 3000,
+                                                           false, false, true, {}, {}, {}, NotificationKind::Always);
                                 } else {
                                     ult::deleteFileOrDirectory(ult::NOTIFICATIONS_FLAG_FILEPATH);
                                     if (notification)
-                                        notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_DISABLED, 22, 0);
+                                        notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_DISABLED, 22, 0, {}, {}, 3000,
+                                                           false, false, true, {}, {}, {}, NotificationKind::Always);
                                 }
                                 shData->keysDown &= ~KEY_MINUS;
                                 shData->keysHeld &= ~KEY_MINUS;
@@ -21241,7 +21281,7 @@ namespace tsl {
                                 // would misreport a missing overlay as AMS-incompatible.
                                 if (!ult::isFile(overlayPath)) {
                                     if (tsl::notification) {
-                                        tsl::notification->showNow(ult::NOTIFY_HEADER+ult::OVERLAY_DOES_NOT_EXIST, 22);
+                                        tsl::notification->showNow(tsl::NotificationKind::Error, ult::NOTIFY_HEADER+ult::OVERLAY_DOES_NOT_EXIST, 22);
                                     }
                                     continue;
                                 }
@@ -21253,7 +21293,7 @@ namespace tsl {
                                         ult::OVERLAYS_INI_FILEPATH, overlayFileName, "force_support");
                                     if (forceSupportStatus != ult::TRUE_STR) {
                                         if (tsl::notification) {
-                                            tsl::notification->showNow(ult::NOTIFY_HEADER+ult::INCOMPATIBLE_WARNING, 22);
+                                            tsl::notification->showNow(tsl::NotificationKind::Warning, ult::NOTIFY_HEADER+ult::INCOMPATIBLE_WARNING, 22);
                                         }
                                         continue;
                                     }

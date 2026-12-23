@@ -55,6 +55,8 @@ namespace ult {
     extern std::atomic<int> downloadPercentage;
     extern std::atomic<int> unzipPercentage;
     
+    bool hasInternetAccess();   // connected and has an address and DNS; asks nifm only, takes no network time
+
     // Main API functions - thread-safe and optimized
     bool downloadFile(const std::string& url, const std::string& toDestination, bool noSocketInit=false, bool noPercentagePolling=false);
     bool unzipFile(const std::string& zipFilePath, const std::string& extractTo);

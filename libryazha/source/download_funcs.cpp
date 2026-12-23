@@ -31,7 +31,7 @@ namespace ult {
 
 
 // Quick connectivity pre-check before spinning up curl
-static bool hasInternetAccess() {
+bool hasInternetAccess() {
     if (R_FAILED(nifmInitialize(NifmServiceType_User)))
         return false;
     NifmInternetConnectionType type;

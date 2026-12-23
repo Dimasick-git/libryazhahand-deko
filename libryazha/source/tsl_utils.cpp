@@ -923,11 +923,8 @@ namespace ult {
     std::string WALLPAPER_OVERVIEW_DESC;
     std::string WIDGET_OVERVIEW_DESC;
     std::string FEATURES_OVERVIEW_DESC;
-    std::string INTERFACE_OVERVIEW_DESC;
     std::string UPDATES_OVERVIEW_DESC;
     std::string DEVICE_OVERVIEW_DESC;
-    std::string INPUT;       // libryazhahand#16
-    std::string HOLD_TIME;   // libryazhahand#16
     std::string WIDGET;
     std::string WIDGET_ITEMS;
     std::string WIDGET_SETTINGS;
@@ -941,7 +938,6 @@ namespace ult {
     std::string DYNAMIC_TEMPS;
     std::string CENTER_ALIGNMENT;
     std::string EXTENDED_BACKDROP;
-    std::string MISCELLANEOUS;
 
     std::string INPUT_SETTINGS;
     std::string LAUNCH_COMBOS;
@@ -1095,13 +1091,11 @@ namespace ult {
     // определены выше (upstream v2.4.5 перенёс их в новый блок) -- здесь
     // остаются только наши форк-строки без дублей.
     std::string LIBRYZHAND_TITLES;
-    std::string LIBRYZHAND_VERSIONS;
     std::string GLASS_BLUR;
 
     std::string TXT_READER;
     std::string NO_TXT_FILES_FOUND;
     std::string TEXT_COLOR;
-    std::string TEXT_COLOR_PICKER_HINT;
     std::string UPDATE_LANGUAGES;
     std::string EXTERNAL_NOTIFICATIONS;
     std::string STAIRCASE_EFFECT;
@@ -1110,7 +1104,36 @@ namespace ult {
     std::string SOUND_ENTER;
     std::string SOUND_EXIT;
     std::string SOUND_WALL;
-    std::string USERGUIDE_OFFSET;
+    std::string NETWORK;
+    std::string NOTIFICATIONS_OVERVIEW_DESC;
+    std::string NOTIFY_KINDS;
+    std::string NOTIFY_INFO;
+    std::string NOTIFY_SUCCESS;
+    std::string NOTIFY_WARNING;
+    std::string NOTIFY_ERROR;
+    std::string NOTIFY_DURATION;
+    std::string CLEAR_QUEUE;
+    std::string AUTO;
+    std::string SEC_ABBR;
+    std::string SOUND_SETTINGS;
+    std::string HOME_LIGHT;
+    std::string LED_SOLID;
+    std::string LED_PULSE;
+    std::string LED_FADE;
+    std::string LED_ON_PRESS;
+    std::string CHECK_UPDATES;
+    std::string UP_TO_DATE;
+    std::string NOT_CHECKED;
+    std::string NO_INTERNET;
+    std::string GITHUB_NO_ANSWER;
+    std::string NO_SOUND_PACKS;
+    std::string FILE_IS_EMPTY;
+    std::string SAMPLE_TEXT;
+    std::string ON_HOME_MENU;
+    std::string HOME_TILES_FULL;
+    std::string HOME_TILE_FAILED;
+    std::string TXT_READER_HINT;
+    std::string NO_UPDATES;
     std::string RYZHAND_HAS_STARTED;
     std::string RYZHAND_HAS_RESTARTED;
     std::string NEW_UPDATE_IS_AVAILABLE;
@@ -2393,7 +2416,7 @@ namespace ult {
     
     
     // Widget settings
-    bool hideClock, hideBattery, hidePCBTemp, hideSOCTemp, dynamicWidgetColors, dynamicWidgetBorder;
+    bool hideClock, hideNetwork, hideBattery, hidePCBTemp, hideSOCTemp, dynamicWidgetColors, dynamicWidgetBorder;
     bool hideWidgetBackdrop, hideWidgetBorder, centerWidgetAlignment, extendedWidgetBackdrop;
 
     // Shared helper: single hash lookup instead of count() + at()
@@ -2409,6 +2432,7 @@ namespace ult {
         auto ryazhahandSection = getKeyValuePairsFromSection(RYZHAND_CONFIG_INI_PATH, RYZHAND_PROJECT_NAME);
         
         hideClock             = getBoolFromSection(ryazhahandSection, "hide_clock",               false);
+        hideNetwork           = getBoolFromSection(ryazhahandSection, "hide_network",             hideClock);
         hideBattery           = getBoolFromSection(ryazhahandSection, "hide_battery",             true);
         hideSOCTemp           = getBoolFromSection(ryazhahandSection, "hide_soc_temp",            true);
         hidePCBTemp           = getBoolFromSection(ryazhahandSection, "hide_pcb_temp",            true);
@@ -2421,7 +2445,7 @@ namespace ult {
     }
     #endif
     
-    bool cleanVersionLabels, hideOverlayVersions, hidePackageVersions, useLibryazhahandTitles, useLibryazhahandVersions, usePackageTitles, usePackageVersions, useInPackageTitles;
+    bool cleanVersionLabels, hideOverlayVersions, hidePackageVersions, useLibryazhahandTitles, usePackageTitles, useInPackageTitles;
     
 
 

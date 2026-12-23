@@ -968,6 +968,14 @@ namespace impl {
         ult::useNotificationsHotkey = getBool("notifications_hotkey", true);
         ult::useSwitch2Notifications = getBool("notifications_switch_2_style", true);
         ult::silenceNotifications   = getBool("silence_notifications");
+        tsl::notificationKindShown[0] = getBool("notify_info",        true);
+        tsl::notificationKindShown[1] = getBool("notify_success",     true);
+        tsl::notificationKindShown[2] = getBool("notify_warning",     true);
+        tsl::notificationKindShown[3] = getBool("notify_error",       true);
+        {
+            const int ms = ult::stoi(getStr("notification_duration", "0"));
+            tsl::notificationDurationMs = ms <= 0 ? 0u : static_cast<u32>(std::clamp(ms, 500, 30000));
+        }
         ult::useSoundEffects        = getBool("sound_effects",        true);
         // Haptics default to the pre-2.6.0 "haptic_feedback" value (otherwise button off, touch on)
         ult::useButtonHaptics       = getBool("button_haptics", getBool("haptic_feedback"));
@@ -997,6 +1005,7 @@ namespace impl {
     
         // Widget / display flags — shared
         ult::hideClock              = getBool("hide_clock");
+        ult::hideNetwork            = getBool("hide_network",            ult::hideClock);   // until 12.2026 it went with the clock
         ult::hideBattery            = getBool("hide_battery",            true);
         ult::hidePCBTemp            = getBool("hide_pcb_temp",           true);
         ult::hideSOCTemp            = getBool("hide_soc_temp",           true);
@@ -1054,7 +1063,8 @@ namespace impl {
 // Max notifications cap (max value of 4 on limited memory, 8 otherwise)
 int maxNotifications = 8;
 
-
+bool notificationKindShown[4] = {true, true, true, true};
+u32  notificationDurationMs = 0;
 
 // Returns true for scripts where every character is a standalone word unit
 static bool isWordPerCharScript(u32 cp) {
