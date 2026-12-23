@@ -40,6 +40,7 @@
 
 #pragma once
 #include "gui_stack.hpp"
+#include "status_icons.hpp"
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -7207,31 +7208,73 @@ namespace tsl {
                 drawRect(x, 0, 3, tsl::cfg::FramebufferHeight, a(highlightColor1));
             }
 
-        #if USING_WIDGET_DIRECTIVE
-            static constexpr s32 BatteryGlyphWidth = 22;
+            // ---- The status row of the HOME menu (status_icons.hpp): one look for HOME, the header widget and sys-quick ----
 
-            // Ryazha style battery glyph drawn in front of the charge percentage.
-            inline void drawBatteryGlyph(s32 x, s32 baseline, u32 charge, const Color& fillColor) {
-                // 15x10 body + 2 px nub + 5 px gap: fits next to two temperatures.
-                const s32 y = baseline - 13;
-                const Color& outline = defaultTextColor;
-                drawRect(x, y, 15, 1, outline);
-                drawRect(x, y + 9, 15, 1, outline);
-                drawRect(x, y, 1, 10, outline);
-                drawRect(x + 14, y, 1, 10, outline);
-                drawRect(x + 15, y + 3, 2, 4, outline);
-                const s32 fill = static_cast<s32>(std::min<u32>(charge, 100) * 11 / 100);
-                if (fill > 0) drawRect(x + 2, y + 2, fill, 6, fillColor);
+            // x, y: left top corner. The first `lit` Wi-Fi bars are lit, the rest is dimmed; the other icons take 0 or 1.
+            inline void drawStatusIcon(status::Icon icon, s32 x, s32 y, s32 height, const Color& color, u32 lit = 1) {
+                const status::Mask& mask = status::mask(icon, height);
+                for (s32 row = 0; row < mask.height; ++row) {
+                    for (s32 column = 0; column < mask.width; ++column) {
+                        const u32 pixel = mask.pixels[row * mask.width + column];
+                        const u32 light = (pixel >> 4) < lit ? 15 : 4;
+                        const u32 alpha = ((pixel & 0xF) * light * color.a + 112) / 225;
+                        const s32 px = x + column, py = y + row;
+                        if (alpha == 0 || px < 0 || px >= static_cast<s32>(cfg::FramebufferWidth) ||
+                            py < 0 || py >= static_cast<s32>(cfg::FramebufferHeight)) continue;
+                        setPixelBlendDst(px, py, Color(color.r, color.g, color.b, static_cast<u8>(alpha)));
+                    }
+                }
             }
 
-            // Method to draw clock, temperatures, and battery percentage
+            static s32 statusNetworkWidth(const status::State& state, s32 height) {
+                return status::scaled(state.plane && state.network != status::Icon::NoNetwork ? 58 : 28, height);
+            }
+
+            // The plane in airplane mode, then Wi-Fi, the cable or "no connection": each in the middle of its cell.
+            inline void drawStatusNetwork(const status::State& state, s32 x, s32 y, s32 height, const Color& color) {
+                const auto cell = [&](status::Icon icon, s32 middle, u32 lit) {
+                    drawStatusIcon(icon, x + status::scaled(middle, height) - (status::mask(icon, height).width + 1) / 2, y, height, color, lit);
+                };
+                if (state.plane) cell(status::Icon::Plane, 14, 1);
+                if (!state.plane || state.network != status::Icon::NoNetwork) cell(state.network, state.plane ? 44 : 14, state.lit);
+            }
+
+            static s32 statusBatteryWidth(const status::State& state, s32 height) {
+                return status::scaled(state.charger == PsmChargerType_Unconnected ? 36 : state.charger == PsmChargerType_NotSupported ? 55 : 49, height);
+            }
+
+            // The battery and, on its right, a bolt (charging) or a cross (the charger does not fit).
+            inline void drawStatusBattery(const status::State& state, s32 x, s32 y, s32 height, const Color& color) {
+                const auto px = [height](s32 units) { return status::scaled(units, height); };
+                const s32 width = px(33), frame = px(3), nub = px(6), inner = frame + px(2);
+                const bool unsuitable = state.charger == PsmChargerType_NotSupported;
+                const bool charging = state.charger != PsmChargerType_Unconnected && !unsuitable;
+
+                drawRect(x, y, width, frame, color);
+                drawRect(x, y + height - frame, width, frame, color);
+                drawRect(x, y + frame, frame, height - 2 * frame, color);
+                drawRect(x + width - frame, y + frame, frame, height - 2 * frame, color);
+                drawRect(x + width, y + (height - nub) / 2, frame, nub, color);
+                drawRect(x + frame, y + frame, width - 2 * frame, height - 2 * frame, Color(color.r, color.g, color.b, color.a * 2 / 15));
+
+                const s32 gauge = 1 + ((width - 2 * inner - 1) * static_cast<s32>(state.percent) + 50) / 100;
+                drawRect(x + inner, y + inner, gauge, height - 2 * inner,
+                         a(charging ? batteryChargingColor : state.percent <= 15 ? batteryLowColor : batteryColor));
+
+                if (charging) drawStatusIcon(status::Icon::Bolt, x + px(38), y, height, color);
+                else if (unsuitable) drawStatusIcon(status::Icon::Cross, x + px(39), y, height, color);
+            }
+
+        #if USING_WIDGET_DIRECTIVE
+            // Header widget: the clock with the network, under it the temperatures and the charge.
             inline bool drawWidget() {
                 static time_t lastTimeUpdate = 0;
                 static char timeStr[20];
                 static char PCB_temperatureStr[10];
                 static char SOC_temperatureStr[10];
-                static char chargeString[6];
                 static time_t lastSensorUpdate = 0;
+                static status::State statusRow;
+                static time_t lastStatusUpdate = 0;
                 
                 const bool showAnyWidget = !(ult::hideBattery && ult::hidePCBTemp && ult::hideSOCTemp && ult::hideClock);
                 static constexpr size_t xStart = 247-2;
@@ -7278,17 +7321,44 @@ namespace tsl {
                     }
                 }
                 
-                // Calculate base Y offset
-                size_t y_offset = ((ult::hideBattery && ult::hidePCBTemp && ult::hideSOCTemp) || ult::hideClock)
-                                  ? (55 + 2 - 1)
-                                  : (44 + 2 - 1);
-                
-                // Constants for centering calculations
-                const int backdropCenterX = xStart + ((tsl::cfg::FramebufferWidth - 255) >> 1);
-                
-                time_t currentTime = time(nullptr);
-                
-                // Draw clock
+                const time_t currentTime = time(nullptr);
+
+                // Network and charge every 2 seconds, like HOME
+                if (currentTime - lastStatusUpdate >= 2 && !(ult::hideClock && ult::hideBattery)) {
+                    status::poll(statusRow);
+                    lastStatusUpdate = currentTime;
+                }
+
+                // Temperatures every second
+                if ((currentTime - lastSensorUpdate) >= 1) {
+                    if (!ult::hideSOCTemp) {
+                        float socTemp = 0.0f;
+                        ult::ReadSocTemperature(&socTemp);
+                        ult::SOC_temperature.store(socTemp, std::memory_order_release);
+                        snprintf(SOC_temperatureStr, sizeof(SOC_temperatureStr), "%d°C", static_cast<int>(round(socTemp)));
+                    }
+                    
+                    if (!ult::hidePCBTemp) {
+                        float pcbTemp = 0.0f;
+                        ult::ReadPcbTemperature(&pcbTemp);
+                        ult::PCB_temperature.store(pcbTemp, std::memory_order_release);
+                        snprintf(PCB_temperatureStr, sizeof(PCB_temperatureStr), "%d°C", static_cast<int>(round(pcbTemp)));
+                    }
+                    
+                    lastSensorUpdate = currentTime;
+                }
+
+                const bool secondRowEmpty = ult::hideBattery && ult::hidePCBTemp && ult::hideSOCTemp;
+                s32 baseline = (secondRowEmpty || ult::hideClock) ? 56 : 45;
+                const Color rowColor = a(clockColor);
+
+                // The wide backdrop runs past the edge of the screen, so its visible middle is further right.
+                const auto rowStart = [](s32 width) {
+                    const s32 end = static_cast<s32>(cfg::FramebufferWidth) - (ult::extendedWidgetBackdrop ? 21 : 14);
+                    const s32 middle = ult::extendedWidgetBackdrop ? 341 : 346;
+                    return ult::centerWidgetAlignment ? middle - width / 2 : end - width;
+                };
+
                 if (!ult::hideClock) {
                     if (currentTime != lastTimeUpdate || ult::languageWasChanged.load(std::memory_order_acquire)) {
                         struct tm tmNow;
@@ -7298,164 +7368,39 @@ namespace tsl {
                         ult::localizeTimeStr(timeStr);
                         lastTimeUpdate = currentTime;
                     }
-                    
-                    const int timeWidth = getTextDimensions(timeStr, false, 20).first;
-                    
-                    if (ult::centerWidgetAlignment) {
-                        // Centered alignment
-                        drawString(timeStr, false, backdropCenterX - (timeWidth >> 1), y_offset, 20, clockColor);
-                    } else {
-                        // Right alignment
-                        drawString(timeStr, false, tsl::cfg::FramebufferWidth - timeWidth - 25, y_offset, 20, clockColor);
-                    }
-                    
-                    y_offset += 22;
-                }
-                
-                // Update sensor data every second
-                if ((currentTime - lastSensorUpdate) >= 1) {
-                    if (!ult::hideSOCTemp) {
-                        float socTemp = 0.0f;
-                        ult::ReadSocTemperature(&socTemp);
-                        ult::SOC_temperature.store(socTemp, std::memory_order_release);
-                        snprintf(
-                            SOC_temperatureStr, sizeof(SOC_temperatureStr),
-                            "%d°C",
-                            static_cast<int>(round(ult::SOC_temperature.load(std::memory_order_acquire)))
-                        );
-                    }
-                    
-                    if (!ult::hidePCBTemp) {
-                        float pcbTemp = 0.0f;
-                        ult::ReadPcbTemperature(&pcbTemp);
-                        ult::PCB_temperature.store(pcbTemp, std::memory_order_release);
-                        snprintf(
-                            PCB_temperatureStr, sizeof(PCB_temperatureStr),
-                            "%d°C",
-                            static_cast<int>(round(ult::PCB_temperature.load(std::memory_order_acquire)))
-                        );
-                    }
-                    
-                    if (!ult::hideBattery) {
-                        uint32_t bc = 0;
-                        bool charging = false;
-                        ult::powerGetDetails(&bc, &charging);
-                        bc = std::min(bc, 100U);
-                        ult::batteryCharge.store(bc, std::memory_order_release);
-                        ult::isCharging.store(charging, std::memory_order_release);
-                        snprintf(chargeString, sizeof(chargeString), "%u%%", bc);
-                    }
-                    
-                    lastSensorUpdate = currentTime;
-                }
-                
-                if (ult::centerWidgetAlignment) {
-                    // CENTERED ALIGNMENT
-                    int totalWidth = 0;
-                    int socWidth = 0, pcbWidth = 0, chargeWidth = 0;
-                    bool hasMultiple = false;
-                    
-                    const float socTemp = ult::SOC_temperature.load(std::memory_order_acquire);
-                    const float pcbTemp = ult::PCB_temperature.load(std::memory_order_acquire);
-                    const uint32_t batteryCharge = ult::batteryCharge.load(std::memory_order_acquire);
-                    const bool charging = ult::isCharging.load(std::memory_order_acquire);
 
-                    // "100%" is one digit wider than other values, so tighten the
-                    // gap before it by 1 px to keep visual spacing consistent.
-                    const int batteryGap = (batteryCharge == 100) ? 4 : 5;
-                    
-                    if (!ult::hideSOCTemp && socTemp > 0.0f) {
-                        socWidth = getTextDimensions(SOC_temperatureStr, false, 18).first;
-                        totalWidth += socWidth;
-                        hasMultiple = true;
-                    }
-                    if (!ult::hidePCBTemp && pcbTemp > 0.0f) {
-                        pcbWidth = getTextDimensions(PCB_temperatureStr, false, 18).first;
-                        if (hasMultiple) totalWidth += 5;
-                        totalWidth += pcbWidth;
-                        hasMultiple = true;
-                    }
-                    if (!ult::hideBattery && batteryCharge > 0) {
-                        chargeWidth = getTextDimensions(chargeString, false, 18).first + BatteryGlyphWidth;
-                        if (hasMultiple) totalWidth += batteryGap;
-                        totalWidth += chargeWidth;
-                    }
-                    
-                    int currentX = backdropCenterX - (totalWidth >> 1);
-                    if (socWidth > 0) {
-                        drawString(
-                            SOC_temperatureStr, false, currentX, y_offset, 18,
-                            ult::dynamicWidgetColors
-                                ? tsl::GradientColor(socTemp)
-                                : temperatureColor
-                        );
-                        currentX += socWidth + (pcbWidth > 0 ? 5 : batteryGap);
-                    }
-                    if (pcbWidth > 0) {
-                        drawString(
-                            PCB_temperatureStr, false, currentX, y_offset, 18,
-                            ult::dynamicWidgetColors
-                                ? tsl::GradientColor(pcbTemp)
-                                : temperatureColor
-                        );
-                        currentX += pcbWidth + batteryGap;
-                    }
-                    if (chargeWidth > 0) {
-                        const Color batteryColorToUse = charging
-                            ? batteryChargingColor
-                            : (batteryCharge < 20 ? batteryLowColor : batteryColor);
-                        drawBatteryGlyph(currentX, y_offset, batteryCharge, batteryColorToUse);
-                        drawString(chargeString, false, currentX + BatteryGlyphWidth, y_offset, 18, batteryColorToUse);
-                    }
-                    
-                } else {
-                    // RIGHT ALIGNMENT
-                    int chargeWidth = 0, pcbWidth = 0, socWidth = 0;
-                    const float pcbTemp = ult::PCB_temperature.load(std::memory_order_acquire);
-                    const float socTemp = ult::SOC_temperature.load(std::memory_order_acquire);
-                    const uint32_t batteryCharge = ult::batteryCharge.load(std::memory_order_acquire);
-                    const bool charging = ult::isCharging.load(std::memory_order_acquire);
-                    
-                    if (!ult::hideBattery && batteryCharge > 0) {
-                        const Color batteryColorToUse = charging
-                            ? batteryChargingColor
-                            : (batteryCharge < 20 ? batteryLowColor : batteryColor);
-                        chargeWidth = getTextDimensions(chargeString, false, 18).first + BatteryGlyphWidth;
-                        const s32 chargeX = tsl::cfg::FramebufferWidth - chargeWidth - 25;
-                        drawBatteryGlyph(chargeX, y_offset, batteryCharge, batteryColorToUse);
-                        drawString(
-                            chargeString, false,
-                            chargeX + BatteryGlyphWidth,
-                            y_offset, 18, batteryColorToUse
-                        );
-                    }
-                    
-                    int offset = 0;
-                    if (!ult::hidePCBTemp && pcbTemp > 0.0f) {
-                        if (!ult::hideBattery) offset -= 5;
-                        pcbWidth = getTextDimensions(PCB_temperatureStr, false, 18).first;
-                        drawString(
-                            PCB_temperatureStr, false,
-                            tsl::cfg::FramebufferWidth + offset - pcbWidth - chargeWidth - 25,
-                            y_offset, 18,
-                            ult::dynamicWidgetColors
-                                ? tsl::GradientColor(pcbTemp)
-                                : defaultTextColor
-                        );
-                    }
-                    if (!ult::hideSOCTemp && socTemp > 0.0f) {
-                        if (!ult::hidePCBTemp || !ult::hideBattery) offset -= 5;
-                        socWidth = getTextDimensions(SOC_temperatureStr, false, 18).first;
-                        drawString(
-                            SOC_temperatureStr, false,
-                            tsl::cfg::FramebufferWidth + offset - socWidth - pcbWidth - chargeWidth - 25,
-                            y_offset, 18,
-                            ult::dynamicWidgetColors
-                                ? tsl::GradientColor(socTemp)
-                                : defaultTextColor
-                        );
-                    }
+                    const s32 networkOffset = getTextDimensions(timeStr, false, 20).first + 9;
+                    const s32 x = rowStart(networkOffset + statusNetworkWidth(statusRow, 16));
+                    drawString(timeStr, false, x, baseline, 20, rowColor);
+                    drawStatusNetwork(statusRow, x + networkOffset, baseline - 16, 16, rowColor);
+                    baseline += 22;
                 }
+
+                // Laid out from the left; run once without drawing for the width.
+                const auto secondRow = [&](const s32 start, const bool draw) {
+                    s32 x = start;
+                    const auto text = [&](const std::string& str, u32 size, const Color& color) {
+                        x += drawString(str, false, x, baseline, size, color, 0, draw).first;
+                    };
+                    const auto temperature = [&](bool hidden, float value, const char* str) {
+                        if (hidden || value <= 0.0f) return;
+                        if (x > start) x += 4;
+                        text(str, 17, a(ult::dynamicWidgetColors ? tsl::GradientColor(value) : temperatureColor));
+                    };
+                    temperature(ult::hideSOCTemp, ult::SOC_temperature.load(std::memory_order_acquire), SOC_temperatureStr);
+                    temperature(ult::hidePCBTemp, ult::PCB_temperature.load(std::memory_order_acquire), PCB_temperatureStr);
+                    if (!ult::hideBattery && statusRow.percent > 0) {
+                        if (x > start) x += 7;
+                        text(ult::to_string(statusRow.percent), 17, rowColor);
+                        x += 1;
+                        text("%", 13, rowColor);
+                        x += 4;
+                        if (draw) drawStatusBattery(statusRow, x, baseline - 14, 14, rowColor);
+                        x += statusBatteryWidth(statusRow, 14);
+                    }
+                    return x - start;
+                };
+                secondRow(rowStart(secondRow(0, false)), true);
                 return showAnyWidget;
             }
         #endif

@@ -437,9 +437,15 @@ static void initializeThemeVarsFrom(const std::map<std::string, std::map<std::st
     defaultScriptColor           = getColor("default_script_color");
     clockColor                   = getColor("clock_color");
     temperatureColor             = getColor("temperature_color");
-    batteryColor                 = getColor("battery_color");
-    batteryChargingColor         = getColor("battery_charging_color");
-    batteryLowColor              = getColor("battery_low_color");
+    // The battery looks like the one in the HOME menu. The defaults of earlier versions, which they wrote into theme.ini,
+    // count as "not set"; a colour of the theme's own stays.
+    const auto batteryThemeColor = [&](const char* key, const Color& home) {
+        const char* value = getValue(key);
+        return strcasecmp(value + (*value == '#'), getThemeDefault(key)) == 0 ? home : RGB888(value);
+    };
+    batteryColor                 = batteryThemeColor("battery_color", clockColor);
+    batteryChargingColor         = batteryThemeColor("battery_charging_color", RGB888("5AFF0C"));
+    batteryLowColor              = batteryThemeColor("battery_low_color", RGB888("FF5500"));
     widgetBackdropAlpha          = getAlpha("widget_backdrop_alpha");
     widgetBackdropColor          = getColor("widget_backdrop_color", widgetBackdropAlpha);
     widgetBorderColor            = getColor("widget_border_color");
