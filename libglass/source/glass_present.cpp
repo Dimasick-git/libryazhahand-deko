@@ -748,10 +748,12 @@ void writeCaptureParams(const backdrop::Frame& f) {
 }
 
 // Захват кадра g.frame — на видеочип сразу, до acquireImage (см. ryzGpuEnd); его размытие — фон кадров до следующего.
+// false — очередь в ошибке. Проверка и после flush: сбой канала узнаёт именно отправка, а в кадре с захватом она первая.
 bool submitCapture() {
     g.queue.submitCommands(g.captureList);
     if (g.queue.isInErrorState()) return false;
     g.queue.flush();
+    if (g.queue.isInErrorState()) return false;
     g.cachedBlur = true;
     g.capturedValid = true;
     g.capturedId = g.frame.id;
