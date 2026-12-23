@@ -17,7 +17,13 @@
  *  Copyright (c) 2023-2026 ppkantorski
  ********************************************************************************/
 
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE   // fileno and ftruncate: a strict -std=c++26 hides them
+#endif
 #include <ini_funcs.hpp>
+#include <switch.h>
+#include <cerrno>
+#include <unistd.h>
 
 namespace ult {
     std::atomic<unsigned int> iniWriteEpoch{0};
@@ -41,6 +47,33 @@ namespace ult {
             return it->second;
         }
 
+        // Overlays, sys-quick and the loaders share these files. While one process has a file open, fs refuses to open
+        // it for writing or to delete it, and a file being written cannot be opened at all (TargetLocked; errno is just
+        // EIO). That passes in milliseconds, so the call is repeated for up to about 0.1 s. Giving up at once lost the
+        // setting without a word. Any other error, a missing file included, is returned right away.
+        constexpr Result FsTargetLocked = 0xE02;
+        constexpr int IniLockedRetries = 50;
+        constexpr s64 IniLockedRetryNs = 2'000'000;
+
+        template <typename Call>
+        bool retryWhileLocked(Call succeeded) {
+            for (int retries = 0; !succeeded(); ++retries) {
+                if (retries == IniLockedRetries || fsdevGetLastResult() != FsTargetLocked) return false;
+                svcSleepThread(IniLockedRetryNs);
+            }
+            return true;
+        }
+
+        FILE* openIniFile(const std::string& filePath, const char* mode) {
+            FILE* file = nullptr;
+            retryWhileLocked([&] { return (file = fopen(filePath.c_str(), mode)) != nullptr; });
+            return file;   // nullptr: errno is from the last attempt
+        }
+
+        bool removeIniFile(const std::string& filePath) {
+            return retryWhileLocked([&] { return std::remove(filePath.c_str()) == 0; });
+        }
+
         // "key=value\n"
         void appendKeyValue(std::string& out, const std::string& key, const std::string& value) {
             out += key;
@@ -49,25 +82,25 @@ namespace ult {
             out += '\n';
         }
 
-        // Writes a whole INI file. An existing file that is not getting shorter is overwritten
-        // in place instead of with "w" (truncate to 0, then allocate storage again while
-        // writing): fewer SD metadata updates for the same bytes. A shorter or new file is
-        // written with "w". Caller holds the file's lock.
-        void writeIniContent(const std::string& filePath, const std::string& content) {
-            FILE* file = fopen(filePath.c_str(), "r+");
-            if (file) {
-                long oldSize = -1;
-                if (fseek(file, 0, SEEK_END) == 0) oldSize = ftell(file);
-                if (oldSize < 0 || oldSize > static_cast<long>(content.size()) || fseek(file, 0, SEEK_SET) != 0) {
-                    fclose(file);
-                    file = nullptr;
-                }
+        // Replaces the content of a file that is open for writing, and closes it. The file is overwritten in place
+        // instead of with "w" (truncate to 0, then allocate storage again while writing): fewer SD metadata updates
+        // for the same bytes.
+        void replaceIniContent(FILE* file, const std::string& content) {
+            long oldSize = 0;
+            if (fseek(file, 0, SEEK_END) == 0) oldSize = ftell(file);
+            if (fseek(file, 0, SEEK_SET) == 0) {
+                setvbuf(file, nullptr, _IONBF, 0);   // one write of the whole content
+                const size_t written = content.empty() ? 0 : fwrite(content.data(), 1, content.size(), file);
+                if (written == content.size() && oldSize > static_cast<long>(written)) ftruncate(fileno(file), written);
             }
-            if (!file) file = fopen(filePath.c_str(), "w");
-            if (!file) return;
-            setvbuf(file, nullptr, _IONBF, 0);   // one write of the whole content
-            if (!content.empty()) fwrite(content.data(), 1, content.size(), file);
             fclose(file);
+        }
+
+        // Writes a whole INI file. Caller holds the file's lock.
+        void writeIniContent(const std::string& filePath, const std::string& content) {
+            FILE* file = openIniFile(filePath, "r+");
+            if (!file && errno == ENOENT) file = openIniFile(filePath, "w");
+            if (file) replaceIniContent(file, content);
         }
     }
 
@@ -98,7 +131,7 @@ namespace ult {
 
         PackageHeader packageHeader;
         
-        FILE* file = fopen(filePath.c_str(), "r");
+        FILE* file = openIniFile(filePath, "r");
         if (!file) {
             return packageHeader;
         }
@@ -329,7 +362,7 @@ namespace ult {
     
         std::map<std::string, std::map<std::string, std::string>> parsedData;
         
-        FILE* file = fopen(configIniPath.c_str(), "r");
+        FILE* file = openIniFile(configIniPath, "r");
         if (!file) {
             return parsedData;
         }
@@ -407,7 +440,7 @@ namespace ult {
         std::map<std::string, std::string> sectionData;
     
         
-        FILE* file = fopen(configIniPath.c_str(), "r");
+        FILE* file = openIniFile(configIniPath, "r");
         if (!file) {
             return sectionData;
         }
@@ -481,7 +514,7 @@ namespace ult {
         std::vector<std::string> sections;
     
         
-        FILE* file = fopen(filePath.c_str(), "r");
+        FILE* file = openIniFile(filePath, "r");
         if (!file) {
             return sections;
         }
@@ -570,7 +603,7 @@ namespace ult {
     
         std::string value;
         
-        FILE* file = fopen(filePath.c_str(), "r");
+        FILE* file = openIniFile(filePath, "r");
         if (!file) {
             return value;
         }
@@ -655,7 +688,7 @@ namespace ult {
 
         const std::string tempPath = filePath + ".tmp";
         
-        FILE* inputFile = fopen(filePath.c_str(), "r");
+        FILE* inputFile = openIniFile(filePath, "r");
         if (!inputFile) {
             #if USING_LOGGING_DIRECTIVE
             if (!disableLogging)
@@ -717,7 +750,7 @@ namespace ult {
         fclose(outputFile);
     
         // Replace the original file with the temp file with error checking
-        if (std::remove(filePath.c_str()) != 0) {
+        if (!removeIniFile(filePath)) {
             #if USING_LOGGING_DIRECTIVE
             if (!disableLogging)
                 logMessage("Failed to delete the original file: " + filePath);
@@ -756,10 +789,13 @@ namespace ult {
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
         IniWriteMark writeMark;
 
-        FILE* configFile = fopen(fileToEdit.c_str(), "r");
+        // One handle from the first read to the last write: another process cannot save its own setting in between
+        // and have it overwritten with the text read before that.
+        FILE* configFile = openIniFile(fileToEdit, "r+");
         if (!configFile) {
+            if (errno != ENOENT) return;   // it exists: a new file would replace all its settings with this one
             createDirectory(getParentDirFromPath(fileToEdit));
-            configFile = fopen(fileToEdit.c_str(), "w"); // Create a new file if it doesn't exist
+            configFile = openIniFile(fileToEdit, "w"); // Create a new file if it doesn't exist
             if (configFile) {
                 fputSection(configFile, desiredSection);
                 fputKeyValue(configFile, desiredKey, desiredValue);
@@ -882,8 +918,7 @@ namespace ult {
             appendKeyValue(buffer, desiredKey, desiredValue);
         }
     
-        fclose(configFile);
-        writeIniContent(fileToEdit, buffer);
+        replaceIniContent(configFile, buffer);
     }
     
     
@@ -935,10 +970,11 @@ namespace ult {
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
         IniWriteMark writeMark;
 
-        FILE* inputFile = fopen(filePath.c_str(), "r");
+        FILE* inputFile = openIniFile(filePath, "r");
         if (!inputFile) {
+            if (errno != ENOENT) return;
             // Create new file with just the section if file doesn't exist
-            FILE* newFile = fopen(filePath.c_str(), "w");
+            FILE* newFile = openIniFile(filePath, "w");
             if (newFile) {
                 fputSection(newFile, sectionName);
                 fclose(newFile);
@@ -1031,7 +1067,7 @@ namespace ult {
         fclose(tempFile);
         
         // Replace the original file with the temp file
-        if (std::remove(filePath.c_str()) != 0) {
+        if (!removeIniFile(filePath)) {
             #if USING_LOGGING_DIRECTIVE
             if (!disableLogging)
                 logMessage("Failed to delete the original file: " + filePath);
@@ -1066,7 +1102,7 @@ namespace ult {
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
         IniWriteMark writeMark;
 
-        FILE* configFile = fopen(filePath.c_str(), "r");
+        FILE* configFile = openIniFile(filePath, "r");
         if (!configFile) {
             #if USING_LOGGING_DIRECTIVE
             if (!disableLogging)
@@ -1108,7 +1144,7 @@ namespace ult {
         fclose(tempFile);
     
         // Replace the original file with the modified temporary file
-        if (remove(filePath.c_str()) != 0) {
+        if (!removeIniFile(filePath)) {
             #if USING_LOGGING_DIRECTIVE
             if (!disableLogging)
                 logMessage("Failed to delete the original file: " + filePath);
@@ -1140,7 +1176,7 @@ namespace ult {
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
         IniWriteMark writeMark;
 
-        FILE* configFile = fopen(filePath.c_str(), "r");
+        FILE* configFile = openIniFile(filePath, "r");
         if (!configFile) {
             #if USING_LOGGING_DIRECTIVE
             if (!disableLogging)
@@ -1229,7 +1265,7 @@ namespace ult {
         fclose(tempFile);
     
         // Replace the original file with the temp file
-        if (remove(filePath.c_str()) != 0) {
+        if (!removeIniFile(filePath)) {
             #if USING_LOGGING_DIRECTIVE
             if (!disableLogging)
                 logMessage("Failed to delete the original file: " + filePath);
@@ -1254,7 +1290,7 @@ namespace ult {
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
         IniWriteMark writeMark;
 
-        FILE* configFile = fopen(filePath.c_str(), "r");
+        FILE* configFile = openIniFile(filePath, "r");
         if (!configFile) {
             #if USING_LOGGING_DIRECTIVE
             if (!disableLogging)
@@ -1322,7 +1358,7 @@ namespace ult {
         fclose(tempFile);
 
         // Replace the original file with the temp file
-        if (remove(filePath.c_str()) != 0) {
+        if (!removeIniFile(filePath)) {
             #if USING_LOGGING_DIRECTIVE
             if (!disableLogging)
                 logMessage("Failed to delete the original file: " + filePath);
@@ -1433,7 +1469,7 @@ namespace ult {
         auto fileMutex = getFileMutex(packageIniPath);
         std::shared_lock<std::shared_mutex> lock(*fileMutex);
         
-        FILE* packageFile = fopen(packageIniPath.c_str(), "r");
+        FILE* packageFile = openIniFile(packageIniPath, "r");
         if (!packageFile) return {};
         
         std::vector<std::pair<std::string, std::vector<std::vector<std::string>>>> options;
@@ -1491,7 +1527,7 @@ namespace ult {
         auto fileMutex = getFileMutex(packageIniPath);
         std::shared_lock<std::shared_mutex> lock(*fileMutex);
         
-        FILE* packageFile = fopen(packageIniPath.c_str(), "r");
+        FILE* packageFile = openIniFile(packageIniPath, "r");
         if (!packageFile) return {};
         
         std::vector<std::vector<std::string>> sectionCommands;
@@ -1590,7 +1626,7 @@ namespace ult {
         const std::string tempPath = filePath + ".tmp";
         const bool matchAll = patternKey.empty();
         
-        FILE* in = fopen(filePath.c_str(), "r");
+        FILE* in = openIniFile(filePath, "r");
         if (!in) return;
         FILE* out = fopen(tempPath.c_str(), "w");
         if (!out) { fclose(in); return; }
@@ -1678,7 +1714,7 @@ namespace ult {
         fclose(in);
         fclose(out);
         
-        std::remove(filePath.c_str());
+        removeIniFile(filePath);
         std::rename(tempPath.c_str(), filePath.c_str());
     }
 
