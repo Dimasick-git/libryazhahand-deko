@@ -150,6 +150,7 @@ constexpr u64 GameCaptureIntervalNs = 100'000'000;
 constexpr u64 GameIdleCaptureIntervalNs = 200'000'000;
 std::atomic<bool> g_inGame{false};   // темп от главного цикла Tesla (ryzGlassSetPace)
 std::atomic<bool> g_active{true};
+std::atomic<bool> g_plain{false};    // кадры без фона игры (ryzGlassSetPlain)
 std::atomic<bool> g_follow{false};   // режим монитора (ryzGlassSetFollow); за игрой — только кадры с рамкой HUD
 bool g_followOff = false;            // glass_follow_off.flag при запуске
 bool g_economy = false;              // glass_economy.flag при запуске
@@ -1104,6 +1105,10 @@ extern "C" void ryzGlassRelease(void) {
     dropSources(true, 0);
 }
 
+// Кадры карточки с ходом работы над спрятанным окном: висит минутами, а рисуется раз в секунду. Фон игры под неё не
+// захватывать, поток захвата не будить, импорты чужих буферов снять — как у спрятанного окна.
+extern "C" void ryzGlassSetPlain(bool plain) { g_plain.store(plain, std::memory_order_relaxed); }
+
 extern "C" void ryzGlassSetRegion(s32 x, s32 y, s32 w, s32 h) {
     if (w <= 0 || h <= 0) {
         g_regionSet = false;
@@ -1200,12 +1205,13 @@ extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
             readGpuTimes();
         }
     }
+    const bool plain = g_plain.load(std::memory_order_relaxed);
     // Буфер дисплея импортируется здесь: видеочип прошлый кадр закончил, список захвата можно переписать.
-    backdrop::frameShown();
+    if (!plain) backdrop::frameShown();
     // «Размытие GPU» на этот кадр. Выключили — прежнее размытие не держим: включат снова, и до свежего захвата будет
     // фон темы, а не давний кадр.
-    g.blurOn = g_enabled.load(std::memory_order_relaxed);
-    if (!g.blurOn) g.cachedBlur = false;
+    g.blurOn = !plain && g_enabled.load(std::memory_order_relaxed);
+    if (!g.blurOn && !plain) g.cachedBlur = false;   // после карточки окно откроется с прежним размытием, как всегда
     // Первый кадр через видеочип ждёт найденный буфер дисплея (по подсказке — миллисекунды), чтобы оверлей сразу
     // появился со стеклом. Не дольше HoldBackdropNs.
     if (g.frames == 0 && g.blurOn) {
@@ -1226,7 +1232,7 @@ extern "C" void* ryzGpuBegin(u8* backgroundAlpha) {
     }
     if (g.captureThisFrame) g.frame = candidate;
     // Импорты буферов, которых нет на экране, — снять (буфер этого кадра остаётся).
-    dropSources(false, g.captureThisFrame ? candidate.id : 0);
+    dropSources(plain, g.captureThisFrame ? candidate.id : 0);
     const bool paused = g.cachedBlur && !g.captureThisFrame;
     if (g.blurOn && paused != g.capturePaused && g.captureChanges++ < 8)
         log(paused ? "glass: capture paused (no committed frame or overlay plane), keeping last GPU blur"

@@ -41,6 +41,7 @@
 #pragma once
 #include "gui_stack.hpp"
 #include "notification_kind.hpp"
+#include "progress_card.hpp"
 #include "pads.hpp"
 #include "status_icons.hpp"
 
@@ -507,6 +508,8 @@ extern "C" {
     // Перед сном спрятанного окна: импорты буферов чужих процессов (кадры игры) отпустить — спрятанный оверлей живёт и
     // после выхода игры, а импорт держит её память, и pm не запускает следующую игру.
     void ryzGlassRelease(void) __attribute__((weak));
+    // Кадры карточки с ходом работы над спрятанным окном: без фона игры — он не захватывается, и её буферы не держатся.
+    void ryzGlassSetPlain(bool plain) __attribute__((weak));
     // Слой сдвинули (окно оверлея перетащили за шапку): новый layerRect для поиска своего окна на экране.
     void ryzGpuSetLayerRect(const float layerRect[4]) __attribute__((weak));
 }
@@ -16916,7 +16919,7 @@ namespace tsl {
         NotificationPrompt()
             : enabled_(true),
               generation_(notificationGeneration.load(std::memory_order_acquire))
-        {}
+        { board_.kinds = notificationKindShown; }
 
         ~NotificationPrompt() { shutdown(); }
 
@@ -17116,6 +17119,15 @@ namespace tsl {
         bool dismissAt(s32 tx, s32 ty);
         bool dismissFront();
 
+        // ── Карточки с ходом работы (progress_card.hpp): видны, только пока окно спрятано. В isActive() не входят —
+        // висят, пока идёт работа, и не должны держать ни закрытие оверлея, ни режимы монитора.
+        void scanProgress(std::vector<std::string>& files, const std::vector<std::string>& marks, bool resumed);
+        void dropProgress();
+        [[nodiscard]] bool progressShown() const;
+        [[nodiscard]] u64 progressWait() const;
+        void setOverlayHidden(bool hidden);
+        bool progressTap(s32 tx, s32 ty);
+
     private:
         static constexpr size_t MAX_NOTIFS        = 30;
         static constexpr u32    FADE_DURATION_MS  = 83;
@@ -17139,6 +17151,8 @@ namespace tsl {
         };
 
         Slot               slots_[MAX_VISIBLE];
+        progress::Board    board_;
+        u64                progressReadNs_ = 0;
         mutable std::mutex state_mutex_;
         std::priority_queue<NotifEntry, std::vector<NotifEntry>, NotifCompare> pending_queue_;
         std::atomic<bool>  enabled_{true};
@@ -17173,6 +17187,7 @@ namespace tsl {
         }
 
         void clearAll_NoLock() {
+            board_.clear();
             for (int i = 0; i < maxNotifications; ++i) slots_[i] = Slot{};
             while (!pending_queue_.empty()) pending_queue_.pop();
         }
@@ -17243,6 +17258,9 @@ namespace tsl {
         [[gnu::noinline]]
         void drawSlot(gfx::Renderer* renderer, const Slot& slot,
                       s32 baseY, float fadeAlpha, bool promptOnly);
+
+        [[gnu::noinline]]
+        void drawProgress(gfx::Renderer* renderer, const progress::Card& card, s32 baseY, u64 now);
 
         #if IS_LAUNCHER_DIRECTIVE
         [[gnu::noinline]]
@@ -19178,7 +19196,7 @@ namespace tsl {
         
             // Notification handling — safe, consistent, and null-guarded
             {
-                if (notification && notification->isActive()) {
+                if (notification && (notification->isActive() || (promptOnly && notification->progressShown()))) {
                     #if IS_STATUS_MONITOR_DIRECTIVE
                     if (isRendering && !wasRendering) {
                         isRendering  = false;
@@ -20848,6 +20866,9 @@ namespace tsl {
                                         };
 
                                         static std::string fullPath;
+                                        static std::vector<std::string> progressFiles, progressMarks;
+                                        progressFiles.clear();
+                                        progressMarks.clear();
                                         struct dirent* entry;
 
                                         while ((entry = readdir(dir)) != nullptr) {
@@ -20855,6 +20876,10 @@ namespace tsl {
 
                                             const char*  fname = entry->d_name;
                                             const size_t len   = strlen(fname);
+
+                                            const std::string_view fileName(fname, len);
+                                            if (fileName.ends_with(progress::FILE_EXT)) progressFiles.emplace_back(fileName);
+                                            if (fileName.ends_with(progress::MARK_EXT)) progressMarks.emplace_back(fileName);
 
                                             if (len <= 7 || strcmp(fname + len - 7, ".notify") != 0)
                                                 continue;
@@ -20964,6 +20989,7 @@ namespace tsl {
                                             }
                                         }
                                         closedir(dir);
+                                        if (notification) notification->scanProgress(progressFiles, progressMarks, firstPoll);
 
                                         // ── Dispatch ────────────────────────────────────────────────────
                                         if (notification) {
@@ -20991,6 +21017,7 @@ namespace tsl {
                                     } // end dispatch branch
 
                                 } else {
+                                    if (notification) notification->dropProgress();
                                     // Notifications disabled: delete all .notify files.
                                     struct dirent* entry;
                                     static std::string fullPath;
@@ -21065,6 +21092,7 @@ namespace tsl {
                             currentTouchTick = nowTick;
                             lastTouchX = currentTouch.x;
                             lastTouchY = currentTouch.y;
+                            if (notification) notification->progressTap(static_cast<s32>(currentTouch.x), static_cast<s32>(currentTouch.y));
                         }
 
                         if (!shData->overlayOpen)
@@ -22551,8 +22579,11 @@ namespace tsl {
                     exitLaunching(); break;
                 }
                 
+                // Карточки с ходом работы видны, пока окно спрятано. Оверлею, который закрывают, их не ждать.
+                const bool progressCards = !firstLoop && !exitAfterPrompt && notification && notification->progressShown();
+
                 // Wait for events only if no active notification
-                if (!(notification && notification->isActive())) {
+                if (!progressCards && !(notification && notification->isActive())) {
                     // Спрятанное окно не держит буферы чужих процессов: импорты стекла (кадры игры) — отпустить до сна.
                     // Иначе после выхода игры её память не возвращается пулу приложений, и pm не запускает следующую.
                     if (ryzGlassRelease) ryzGlassRelease();
@@ -22573,14 +22604,16 @@ namespace tsl {
                 ueventClear(&notificationEvent);
                 ueventClear(&shData.comboEvent);
                 
-                if ((notification && notification->isActive() && !firstLoop) || index == 1) {
+                if (progressCards || (notification && notification->isActive() && !firstLoop) || index == 1) {
                     comboBreakout = false;
+                    if (notification) notification->setOverlayHidden(true);
                     
                     while (shData.running.load(std::memory_order_acquire)) {
                         {
                             if (ult::launchingOverlay.load(std::memory_order_acquire)) {
                                 exitLaunching(); break;
                             }
+                            if (ryzGlassSetPlain) ryzGlassSetPlain(notification && !notification->isActive() && notification->progressShown());
                             overlay->loop(true); // Draw prompts while hidden
 
                             // ── Notification touch-dismiss while overlay is hidden ──────────────
@@ -22623,9 +22656,26 @@ namespace tsl {
                         }
                         
                         if (!(notification && notification->isActive()) && !overlayAppletHudActive()) {
-                            break;
+                            if (exitAfterPrompt || !(notification && notification->progressShown())) break;
+                            // Только карточки с ходом работы: кадр уже на экране, следующий — когда что-то изменится.
+                            // Событие окна здесь значит то же, что и в ожидании выше: показаться или закрыться.
+                            if (const u64 pause = notification->progressWait()) {
+                                s32 woke = -1;
+                                if (R_SUCCEEDED(waitMulti(&woke, pause, waiterForUEvent(&shData.comboEvent),
+                                                          waiterForUEvent(&notificationEvent)))) {
+                                    if (woke == 0) {
+                                        ueventClear(&shData.comboEvent);
+                                        mainComboHasTriggered.store(false, std::memory_order_release);
+                                        comboBreakout = true;
+                                        break;
+                                    }
+                                    ueventClear(&notificationEvent);
+                                }
+                            }
                         }
                     }
+                    if (notification) notification->setOverlayHidden(false);
+                    if (ryzGlassSetPlain) ryzGlassSetPlain(false);
                     
                     if (!comboBreakout || !shData.running.load(std::memory_order_acquire)) {
                         {

@@ -1386,7 +1386,7 @@ int NotificationPrompt::findHitSlot_NoLock(s32 tx, s32 ty) const {
     for (int i = 0; i < maxNotifications; ++i) {
         const Slot& slot = slots_[i];
         if (!(slot.flags & SLOT_ACTIVE) || slot.data.state == PromptState::Inactive) continue;
-        const s32 sy = static_cast<s32>(slot.yCurrent);
+        const s32 sy = static_cast<s32>(slot.yCurrent + board_.offset(ult::nowNs()));
         const s32 sh = getEffectiveHeight(slot);
         if (tx >= sx && tx < sx + NOTIF_WIDTH &&
             ty >= sy && ty < sy + sh)
@@ -1402,6 +1402,16 @@ void NotificationPrompt::draw(gfx::Renderer* renderer, bool promptOnly) {
     std::lock_guard<std::mutex> lg(state_mutex_);
     const u64 now = ult::nowNs();
 
+    // Карточки с ходом работы — сверху, обычные уведомления — под ними
+    float progressY = 0.f;
+    if (board_.onScreen()) {
+        for (const progress::Card& card : board_.cards()) {
+            drawProgress(renderer, card, static_cast<s32>(progressY), now);
+            progressY += card.height(now);
+        }
+        board_.drawn(now);
+    }
+
     for (int i = 0; i < maxNotifications; ++i) {
         const Slot& slot = slots_[i];
         if (!(slot.flags & SLOT_ACTIVE) || slot.data.text.empty() ||
@@ -1414,8 +1424,22 @@ void NotificationPrompt::draw(gfx::Renderer* renderer, bool promptOnly) {
             fadeAlpha = easeInOut(slot.data.state == PromptState::FadingIn ? t : 1.0f - t);
         }
 
-        drawSlot(renderer, slot, static_cast<s32>(slot.yCurrent), fadeAlpha, promptOnly);
+        drawSlot(renderer, slot, static_cast<s32>(slot.yCurrent + progressY), fadeAlpha, promptOnly);
     }
+}
+
+// Значок программы — по имени файла: RyazhaHome-123.notify -> assets/notifications/RyazhaHome.rgba
+static bool loadNotificationIcon(std::string name, std::unique_ptr<u8[]>& icon) {
+    const size_t dot  = name.rfind('.');
+    if (dot  != std::string::npos) name.erase(dot);
+    const size_t dash = name.rfind('-');
+    if (dash != std::string::npos) name.erase(dash);
+    icon = std::make_unique<u8[]>(NotificationPrompt::NOTIF_ICON_BYTES);
+    if (ult::loadRGBA8888toRGBA4444(ult::NOTIFICATIONS_ICONS_PATH + name + ".rgba", icon.get(),
+                                    NotificationPrompt::NOTIF_ICON_DIM * NotificationPrompt::NOTIF_ICON_DIM * 4))
+        return true;
+    icon.reset();
+    return false;
 }
 
 void NotificationPrompt::update() {
@@ -1426,11 +1450,26 @@ void NotificationPrompt::update() {
     const u64 now = ult::nowNs();
     bool anyCleared = false;
 
+    board_.tick(now);
+    for (progress::Card& card : board_.cards()) {
+        if (!card.placed) continue;
+        if (card.sound) {
+            card.sound = false;
+            triggerNotificationSound.store(true, std::memory_order_release);
+            signalSound();
+        }
+        if (!card.iconTried) {
+            card.iconTried = true;
+            loadNotificationIcon(card.file, card.icon);
+        }
+    }
+    const s32 progressH = static_cast<s32>(board_.offset(now));
+
     for (int i = 0; i < maxNotifications; ++i) {
         Slot& slot = slots_[i];
         if (!(slot.flags & SLOT_ACTIVE)) continue;
 
-        const bool outOfBounds = static_cast<s32>(slot.yTarget) + getEffectiveHeight(slot)
+        const bool outOfBounds = progressH + static_cast<s32>(slot.yTarget) + getEffectiveHeight(slot)
                                > static_cast<s32>(tsl::cfg::FramebufferHeight);
         if (outOfBounds) {
             slot.data.stateStartNs = now;
@@ -1446,22 +1485,9 @@ void NotificationPrompt::update() {
         if (slot.data.iconPending) {
             slot.data.iconPending = false;
             slot.height = 0;   // the icon column may go away: measure again
-            const std::string& fname = slot.data.fileName;
-            if (!fname.empty()) {
-                std::string base = fname;
-                const size_t dot  = base.rfind('.');
-                if (dot  != std::string::npos) base.erase(dot);
-                const size_t dash = base.rfind('-');
-                if (dash != std::string::npos) base.erase(dash);
-                const std::string iconPath = ult::NOTIFICATIONS_ICONS_PATH + base + ".rgba";
-                slot.iconBuf = std::make_unique<u8[]>(NOTIF_ICON_BYTES);
-                if (ult::loadRGBA8888toRGBA4444(iconPath, slot.iconBuf.get(),
-                                                NOTIF_ICON_DIM * NOTIF_ICON_DIM * 4)) {
-                    slot.flags        |= SLOT_ICON_LOADED;
-                    slot.data.hasIcon  = true;
-                } else {
-                    slot.iconBuf.reset();
-                }
+            if (!slot.data.fileName.empty() && loadNotificationIcon(slot.data.fileName, slot.iconBuf)) {
+                slot.flags        |= SLOT_ICON_LOADED;
+                slot.data.hasIcon  = true;
             }
         }
 
@@ -1957,6 +1983,215 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
         const s32 edgeX = ult::useRightAlignment ? x : x + NOTIF_WIDTH - 1;
         renderer->drawRect(edgeX, baseY, 1, effectiveHeight, fadedEdgeColor);
         renderer->drawRect(x, baseY + effectiveHeight - 1, NOTIF_WIDTH, 1, fadedEdgeColor);
+    }
+    renderer->disableScissoring();
+}
+
+// ── Карточки с ходом работы (progress_card.hpp) ─────────────────────────────
+
+// Файл целиком, до 4 КБ. false — файла нет или его сейчас пишут
+static bool readProgressFile(const std::string& path, std::string& out) {
+    FILE* file = std::fopen(path.c_str(), "rb");
+    if (!file) return false;
+    std::setvbuf(file, nullptr, _IONBF, 0);
+    out.resize(4096);
+    out.resize(std::fread(out.data(), 1, out.size(), file));
+    std::fclose(file);
+    return !out.empty();
+}
+
+// Фоновый поток, под notificationJsonMutex: файлы .progress и .hidden, которые нашлись в папке уведомлений
+void NotificationPrompt::scanProgress(std::vector<std::string>& files, const std::vector<std::string>& marks, bool resumed) {
+    if (isStale()) return;
+    const std::string& folder = ult::NOTIFICATIONS_PATH;
+
+    // Убранные касанием не читать. Отметка без своего файла больше не нужна.
+    for (const std::string& mark : marks) {
+        std::string file = mark.substr(0, mark.size() - progress::MARK_EXT.size());
+        file += progress::FILE_EXT;
+        const auto it = std::find(files.begin(), files.end(), file);
+        if (it == files.end()) remove((folder + mark).c_str());
+        else files.erase(it);
+    }
+
+    {
+        std::lock_guard<std::mutex> lg(state_mutex_);
+        if (files.empty() && board_.empty()) return;
+    }
+
+    const u64 now = ult::nowNs();
+    if (resumed || now - progressReadNs_ >= 500 * progress::MS) {
+        const u64 pass = progressReadNs_ ? std::min(now - progressReadNs_, progress::SECOND) : 0;   // сон консоли — не в счёт
+        progressReadNs_ = now;
+        static std::string raw;
+        for (const std::string& file : files) {
+            bool known, wantsTime;
+            {
+                std::lock_guard<std::mutex> lg(state_mutex_);
+                known = board_.has(file);
+                wantsTime = board_.wantsTime(file);
+            }
+            if (!known && ult::isFile(ult::NOTIFICATIONS_FLAGS_PATH + file.substr(0, file.find('-')) + ".flag")) continue;
+            struct stat info;
+            const s64 written = wantsTime && stat((folder + file).c_str(), &info) == 0 ? info.st_mtim.tv_sec : 0;
+            if (!readProgressFile(folder + file, raw)) continue;
+            std::lock_guard<std::mutex> lg(state_mutex_);
+            board_.put(file, raw, written, resumed, pass, now);
+        }
+    }
+
+    static std::vector<std::string> dead, hidden;
+    dead.clear();
+    bool changed;
+    {
+        std::lock_guard<std::mutex> lg(state_mutex_);
+        board_.sweep(files, now, dead);
+        hidden = board_.marks();
+        changed = board_.dirty();
+    }
+    for (const std::string& file : dead) remove((folder + file).c_str());
+    for (const std::string& file : hidden) {
+        std::string mark = file.substr(0, file.size() - progress::FILE_EXT.size());
+        mark += progress::MARK_EXT;
+        if (FILE* out = std::fopen((folder + mark).c_str(), "wb")) {
+            std::fclose(out);
+            std::lock_guard<std::mutex> lg(state_mutex_);
+            board_.markSaved(file);
+        }
+    }
+    if (changed) ueventSignal(&notificationEvent);
+}
+
+void NotificationPrompt::dropProgress() {
+    std::lock_guard<std::mutex> lg(state_mutex_);
+    if (board_.empty()) return;
+    board_.clear();
+    ueventSignal(&notificationEvent);
+}
+
+bool NotificationPrompt::progressShown() const {
+    if (isStale()) return false;
+    std::lock_guard<std::mutex> lg(state_mutex_);
+    return board_.shown();
+}
+
+u64 NotificationPrompt::progressWait() const {
+    std::lock_guard<std::mutex> lg(state_mutex_);
+    return board_.wait(ult::nowNs());
+}
+
+void NotificationPrompt::setOverlayHidden(bool hidden) {
+    std::lock_guard<std::mutex> lg(state_mutex_);
+    board_.setOnScreen(hidden, ult::nowNs());
+}
+
+bool NotificationPrompt::progressTap(s32 tx, s32 ty) {
+    if (isStale()) return false;
+    // У самых краёв касание — это жест, которым открывают меню
+    static constexpr s32 EDGE = 16;
+    const s32 x = (ult::useRightAlignment ? static_cast<s32>(tsl::cfg::FramebufferWidth) - NOTIF_WIDTH : 0)
+                + static_cast<s32>(ult::layerEdge);
+    if (tx < x + EDGE || tx >= x + NOTIF_WIDTH - EDGE) return false;
+    std::lock_guard<std::mutex> lg(state_mutex_);
+    if (!board_.tap(static_cast<float>(ty - layerEdgeY), ult::nowNs())) return false;
+    ueventSignal(&notificationEvent);
+    return true;
+}
+
+// Строка по ширине: лишнее — многоточием, буквы UTF-8 не режутся
+static std::string fitLine(gfx::Renderer* renderer, std::string line, size_t fontSize, s32 width) {
+    const auto fits = [&](const std::string& s) {
+        return renderer->getNotificationTextDimensions(s, false, fontSize).first <= width;
+    };
+    if (fits(line)) return line;
+    while (!line.empty()) {
+        while (!line.empty() && (static_cast<u8>(line.back()) & 0xC0) == 0x80) line.pop_back();
+        if (!line.empty()) line.pop_back();
+        while (!line.empty() && line.back() == ' ') line.pop_back();
+        if (fits(line + "…")) return line + "…";
+    }
+    return line;
+}
+
+// Сжатая: название с процентами и полоска. Раскрытая: ещё значок и строка подробностей. Между ними всё едет.
+void NotificationPrompt::drawProgress(gfx::Renderer* renderer, const progress::Card& card, s32 baseY, u64 now) {
+    using namespace progress;
+    static constexpr size_t TEXT_FONT = 16;
+    static constexpr s32 PAD = 21, GAP = 3, BAR_H = 6;
+
+    const float fade = card.alpha.at(now), open = card.open.at(now);
+    const s32 height = static_cast<s32>(SLIM_H + (FULL_H - SLIM_H) * open);
+    if (fade <= 0.f || baseY + height > static_cast<s32>(tsl::cfg::FramebufferHeight)) return;
+
+    const auto color = [renderer](Color c, float alpha) { return renderer->a2(applyAlpha(c, alpha)); };
+    const auto mix = [open](s32 slim, s32 full) {
+        return static_cast<s32>(std::lround(static_cast<float>(slim) + static_cast<float>(full - slim) * open));
+    };
+
+    const s32 x     = ult::useRightAlignment ? static_cast<s32>(tsl::cfg::FramebufferWidth) - NOTIF_WIDTH : 0;
+    const s32 inset = ult::useSwitch2Notifications ? S2_INSET : 0;
+    const s32 boxX  = x + inset, boxW = NOTIF_WIDTH - 2 * inset;
+    const s32 boxY  = baseY + inset, boxH = height - inset;
+
+    renderer->enableScissoring(static_cast<u32>(x), static_cast<u32>(baseY), static_cast<u32>(NOTIF_WIDTH), static_cast<u32>(height));
+
+    // Фон непрозрачный: висит долго и рисуется, только когда что-то меняется, — размытый фон игры под ней бы отставал
+    Color background = defaultBackgroundColor;
+    background.a = 0xF;
+    if (inset) renderer->drawRoundedRectSingleThreaded(boxX, boxY, boxW, boxH, S2_RADIUS, color(background, fade));
+    else       renderer->drawRect(boxX, boxY, boxW, boxH, color(background, fade));
+
+    const auto titleFm = tsl::gfx::FontManager::getFontMetricsForCharacter('A', TITLE_FONT);
+    const auto textFm  = tsl::gfx::FontManager::getFontMetricsForCharacter('A', TEXT_FONT);
+    const s32 titleH = titleFm.lineHeight, textH = textFm.lineHeight;
+    const s32 slimTop = (static_cast<s32>(SLIM_H) - inset - (titleH + GAP + BAR_H)) / 2;
+    const s32 fullTop = (static_cast<s32>(FULL_H) - inset - (titleH + GAP + textH + 2 * GAP + BAR_H)) / 2;
+    const s32 top   = boxY + mix(slimTop, fullTop);
+    const s32 barY  = boxY + mix(slimTop + titleH + GAP, fullTop + titleH + GAP + textH + 2 * GAP);
+    const float details = std::clamp(open * 2.f - 1.f, 0.f, 1.f) * fade;   // во второй половине пути: иначе они лягут на полоску
+
+    s32 left = boxX + PAD;
+    if (card.icon) {
+        const s32 pad = (NOTIF_HEIGHT - NOTIF_ICON_DIM) / 2;
+        left = boxX + mix(PAD, pad + NOTIF_ICON_DIM + pad);
+        if (details > 0.f)
+            renderer->drawBitmapRGBA4444(static_cast<u32>(boxX + pad), static_cast<u32>(boxY + (boxH - NOTIF_ICON_DIM) / 2),
+                                         static_cast<u32>(NOTIF_ICON_DIM), static_cast<u32>(NOTIF_ICON_DIM), card.icon.get(), details);
+    }
+    const s32 right = boxX + boxW - PAD, width = right - left;
+
+    s32 titleW = width;
+    if (card.content.percent >= 0) {
+        const std::string percent = std::to_string(card.content.percent) + "%";
+        const s32 percentW = renderer->getNotificationTextDimensions(percent, false, TITLE_FONT).first;
+        renderer->drawNotificationString(percent, false, right - percentW, top + titleFm.ascent, TITLE_FONT,
+                                         color(notificationTextColor, fade));
+        titleW -= percentW + 12;
+    }
+    renderer->drawNotificationString(fitLine(renderer, card.content.title, TITLE_FONT, titleW), false,
+                                     left, top + titleFm.ascent, TITLE_FONT, color(notificationTitleColor, fade));
+    if (details > 0.f && !card.content.text.empty())
+        renderer->drawNotificationString(fitLine(renderer, card.content.text, TEXT_FONT, width), false,
+                                         left, top + titleH + GAP + textFm.ascent, TEXT_FONT, color(notificationTimeColor, details));
+
+    renderer->drawUniformRoundedRect(left, barY, width, BAR_H, color(trackBarEmptyColor, fade));
+    s32 from = 0, to = static_cast<s32>(std::lround(static_cast<float>(width) * card.bar.at(now) / 100.f));
+    if (card.content.percent < 0) {   // сколько всего — неизвестно: по полоске бежит отрезок
+        const s32 length = width * 3 / 10;
+        from = static_cast<s32>(static_cast<float>(width + length) * ease(static_cast<float>(now % SWEEP) / static_cast<float>(SWEEP))) - length;
+        to = std::min(from + length, width);
+        from = std::max(from, 0);
+    } else if (to > 0) {
+        to = std::max(to, BAR_H);
+    }
+    if (to - from >= BAR_H)
+        renderer->drawUniformRoundedRect(left + from, barY, to - from, BAR_H, color(trackBarFullColor, fade));
+
+    if (inset) {
+        drawRoundedOutline(renderer, boxX, boxY, boxW, boxH, S2_RADIUS, S2_BORDER, color(notificationBorderColor, fade));
+    } else {
+        renderer->drawRect(ult::useRightAlignment ? x : x + NOTIF_WIDTH - 1, baseY, 1, height, color(edgeSeparatorColor, fade));
+        renderer->drawRect(x, baseY + height - 1, NOTIF_WIDTH, 1, color(edgeSeparatorColor, fade));
     }
     renderer->disableScissoring();
 }
