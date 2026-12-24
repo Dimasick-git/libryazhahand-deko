@@ -643,6 +643,11 @@ namespace hlp {
      * @param enabled Focus Tesla?
      */
     void requestForeground(bool enabled, bool updateGlobalFlag) {
+        // Показ и уход окна (главный поток) и повторы фонового потока — по очереди. Иначе повтор, начатый до ухода окна,
+        // заканчивал последним, и игра оставалась без кнопок до нажатия HOME.
+        static std::mutex turn;
+        std::scoped_lock lock(turn);
+
         if (updateGlobalFlag) {
             ult::currentForeground.store(enabled, std::memory_order_release);
 
@@ -688,6 +693,9 @@ namespace hlp {
         }
         return;
     #endif
+
+        // Повтор ждал своей очереди, а окно тем временем ушло: кнопки уже у игры.
+        if (enabled && !ult::currentForeground.load(std::memory_order_acquire)) return;
 
         // Панель sys-quick открыта (tsl::dock): ввод у неё не отнимаем — касания нужны ей, а игру держит она сама.
         // Возвращаем же всегда: оверлей мог отнять его, когда панель была закрыта, а теперь она открылась (долгий HOME).
