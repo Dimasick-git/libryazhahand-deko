@@ -15,6 +15,28 @@ namespace tsl::pads {
         return hidSetNpadHandheldActivationMode(HidNpadHandheldActivationMode_Single);
     }
 
+    // The power button makes the library close hid and open it again, and libnx aborts whoever reads it in between
+    // (2345-0008): the overlay is gone until the console is restarted. The library does it under this lock, and a thread
+    // of its own holds HidOpen while it reads hid; heldByAny, heldByOne and touch already do.
+    inline RwLock hidLock{};
+
+    class HidOpen {
+    public:
+        HidOpen() { rwlockReadLock(&hidLock); }
+        ~HidOpen() { rwlockReadUnlock(&hidLock); }
+        HidOpen(const HidOpen&) = delete;
+        HidOpen& operator=(const HidOpen&) = delete;
+    };
+
+    inline Result reopen() {
+        rwlockWriteLock(&hidLock);
+        hidExit();
+        const Result rc = hidInitialize();
+        if (R_SUCCEEDED(rc)) configure();
+        rwlockWriteUnlock(&hidLock);
+        return rc;
+    }
+
     // Overlays are not applets: they share one set of settings, and any of them can change it for the rest. For a look now
     // and then; true if it had to be put back. (Opening an overlay with an older library next to this one changes nothing.)
     inline bool keep() {
@@ -205,6 +227,12 @@ namespace tsl::pads {
     };
 
     // For a thread that only wants to know what is held at the moment, not what was pressed: no Reader to keep
-    inline Input heldByAny() { Reader reader; reader.update(); return reader.window(); }
-    inline Input heldByOne() { Reader reader; reader.update(); return reader.game(); }
+    inline Input heldByAny() { const HidOpen hid; Reader reader; reader.update(); return reader.window(); }
+    inline Input heldByOne() { const HidOpen hid; Reader reader; reader.update(); return reader.game(); }
+
+    // For the same thread: true while there is a finger on the screen
+    inline bool touch(HidTouchScreenState& state) {
+        const HidOpen hid;
+        return hidGetTouchScreenStates(&state, 1) && state.count > 0;
+    }
 }

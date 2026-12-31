@@ -1,10 +1,14 @@
 #pragma once
 // A stand-in for libnx on the PC: the names and values pads.hpp needs, and controllers that tests/pads.cpp sets by hand.
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <shared_mutex>
+#include <thread>
 
 using u8 = std::uint8_t; using u32 = std::uint32_t; using u64 = std::uint64_t; using s32 = std::int32_t; using s64 = std::int64_t;
 using Result = u32;
+#define R_SUCCEEDED(rc) ((rc) == 0)
 
 enum HidNpadIdType { HidNpadIdType_No1 = 0, HidNpadIdType_No2 = 1, HidNpadIdType_No3 = 2, HidNpadIdType_No4 = 3, HidNpadIdType_Handheld = 0x20 };
 
@@ -43,6 +47,23 @@ inline u64 g_fakeNs = 1;
 inline u32 g_fakePlayers = 0, g_fakeStyles = 0;
 inline HidNpadHandheldActivationMode g_fakeMode = HidNpadHandheldActivationMode_Dual;
 
+struct RwLock { std::shared_mutex mutex; };
+inline void rwlockReadLock(RwLock* lock) { lock->mutex.lock_shared(); }
+inline void rwlockReadUnlock(RwLock* lock) { lock->mutex.unlock_shared(); }
+inline void rwlockWriteLock(RwLock* lock) { lock->mutex.lock(); }
+inline void rwlockWriteUnlock(RwLock* lock) { lock->mutex.unlock(); }
+
+// The real one aborts the program for a read of the closed hid, this one counts them
+inline std::atomic<bool> g_fakeOpen{ true };
+inline std::atomic<int> g_fakeReads{ 0 }, g_fakeAborts{ 0 };
+inline void fakeRead() { ++g_fakeReads; if (!g_fakeOpen) ++g_fakeAborts; }
+inline void hidExit() { g_fakeOpen = false; g_fakeMode = HidNpadHandheldActivationMode_Dual; g_fakePlayers = 0; }
+inline Result hidInitialize() { for (int i = 0; i < 50; ++i) std::this_thread::yield(); g_fakeOpen = true; return 0; }
+
+struct HidTouchScreenState { s32 count; };
+inline s32 g_fakeFingers = 0;
+inline size_t hidGetTouchScreenStates(HidTouchScreenState* out, size_t) { fakeRead(); out->count = g_fakeFingers; return 1; }
+
 inline FakePad& fakePad(HidNpadIdType id) { return g_fake[id == HidNpadIdType_Handheld ? 0 : id + 1]; }
 // As the system does it: a single attached Joy-Con is there only in the Single mode, a player only among the supported ones
 inline bool fakeVisible(HidNpadIdType id) {
@@ -59,6 +80,7 @@ inline Result hidSetNpadHandheldActivationMode(HidNpadHandheldActivationMode mod
 inline Result hidGetNpadHandheldActivationMode(HidNpadHandheldActivationMode* mode) { *mode = g_fakeMode; return 0; }
 inline void padInitialize(PadState* pad, HidNpadIdType id) { *pad = {}; pad->id = id; }
 inline void padUpdate(PadState* pad) {
+    fakeRead();
     const FakePad& from = fakePad(pad->id);
     const HidNpadIdType id = pad->id;
     *pad = {};
@@ -71,6 +93,7 @@ inline void padUpdate(PadState* pad) {
     pad->sticks[1] = from.right;
 }
 inline size_t fakeStates(HidNpadIdType id, HidNpadCommonState* out) {
+    fakeRead();
     const FakePad& from = fakePad(id);
     *out = { from.buttons, from.left, from.right, from.attributes };
     return 1;

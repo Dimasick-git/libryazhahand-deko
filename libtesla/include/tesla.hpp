@@ -21607,11 +21607,7 @@ namespace tsl {
                             hidReinitInProgress.store(true, std::memory_order_seq_cst);
                             svcSleepThread(20'000'000ULL); // 20ms — let feedback thread finish
 
-                            hidExit();
-                            if (R_SUCCEEDED(hidInitialize())) {
-                                // hidExit drops the npad configuration: without it the
-                                // buttons stay silent while touch still works.
-                                pads::configure();
+                            if (R_SUCCEEDED(pads::reopen())) {
                                 dock::announceHomeActivate();
                             #if IS_OVERLAY_APPLET_DIRECTIVE
                                 hidsysActivateHomeButton();
@@ -21804,7 +21800,10 @@ namespace tsl {
             // lived in backgroundEventPoller before haptics moved to their own thread.
             // checkAndReinitHaptics() in the loop follows the controller of the last
             // press and reconnects after this.
-            ult::initHaptics();
+            {
+                const pads::HidOpen hid;
+                ult::initHaptics();
+            }
             // Hold rumble: 30 ms beats, one every 250 ms at the start of the hold down to every
             // 55 ms at the end
             u64  beatNs = 0;      // start of the current beat (0 = hold rumble off)
@@ -21840,10 +21839,13 @@ namespace tsl {
                         triggerRumbleClick.store(false, std::memory_order_release);
                         triggerRumbleDoubleClick.store(false, std::memory_order_release);
                     }
-                    if (triggerInitHaptics.exchange(false, std::memory_order_acq_rel)) {
-                        ult::initHaptics();
-                    } else if (!stopping && !launching) {
-                        ult::checkAndReinitHaptics();
+                    {
+                        const pads::HidOpen hid;   // they look which controllers there are
+                        if (triggerInitHaptics.exchange(false, std::memory_order_acq_rel)) {
+                            ult::initHaptics();
+                        } else if (!stopping && !launching) {
+                            ult::checkAndReinitHaptics();
+                        }
                     }
 
                     // Hold rumble (off when stale, not allowed, or closing)

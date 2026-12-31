@@ -188,6 +188,22 @@ int main() {
         s.leads(Console, HidNpadButton_Down, HidNpadButton_Down, "the attached one leads again");
         s.leads(P3, HidNpadButton_X, HidNpadButton_A, "and so does the third player");
     }
+    {
+        Scene s("18. the power button while a thread of its own reads"); attach(LEFT); s.run();
+        std::atomic<bool> stop{ false };
+        const int before = g_fakeReads;
+        std::thread own([&] { HidTouchScreenState state{}; while (!stop) { pads::heldByOne(); pads::heldByAny(); pads::touch(state); } });
+        while (g_fakeReads == before) std::this_thread::yield();
+        for (int i = 0; i < 2000; ++i) { pads::reopen(); std::this_thread::yield(); }
+        stop = true; own.join();
+        s.expect(g_fakeAborts == 0, "nobody reads hid while it is closed");
+        s.reader.reset(); s.pass();
+        s.leads(Console, HidNpadButton_Up, HidNpadButton_Up, "the attached one works after it");
+        HidTouchScreenState state{};
+        s.expect(!pads::touch(state), "no finger");
+        g_fakeFingers = 1; s.expect(pads::touch(state), "a finger");
+        g_fakeFingers = 0;
+    }
     std::printf(failed ? "%d failed\n" : "controllers: all right\n", failed);
     return failed != 0;
 }
